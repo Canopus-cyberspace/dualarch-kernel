@@ -1,0 +1,28 @@
+# workspace 把根仓库和 source crate 绑定成一个 Cargo 构建单元。
+[workspace]
+# members 明确参与构建的 crate，避免 Cargo 扫描到无关目录。
+members = ["source"]
+# resolver 使用新版 feature 解析，减少依赖 feature 在 workspace 内的意外传播。
+resolver = "2"
+
+# profile 固定裸机内核的 panic、优化和链接策略，保证调试与发布构建行为可预期。
+[profile.dev]
+# 裸机环境没有栈展开运行时，因此 panic 直接 abort。
+panic = "abort"
+# 优化级别在可调试性和生成代码质量之间取折中。
+opt-level = 1
+# 关闭调试信息可以减少评测产物体积。
+debug = false
+# LTO 控制跨 crate 优化，按配置决定是否用更长链接时间换取更小产物。
+lto = false
+
+# profile 固定裸机内核的 panic、优化和链接策略，保证调试与发布构建行为可预期。
+[profile.release]
+# 裸机环境没有栈展开运行时，因此 panic 直接 abort。
+panic = "abort"
+# 优化级别在可调试性和生成代码质量之间取折中。
+opt-level = 3
+# 关闭调试信息可以减少评测产物体积。
+debug = false
+# LTO 控制跨 crate 优化，按配置决定是否用更长链接时间换取更小产物。
+lto = true

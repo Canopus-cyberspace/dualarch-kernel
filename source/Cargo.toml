@@ -1,0 +1,22 @@
+# package 区域声明内核 crate 的身份信息和 Rust edition。
+[package]
+name = "uestc-kernel-source"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+path = "lib.rs"
+
+# 每个 bin 对应一个目标架构内核入口，Cargo 会分别生成 ELF。
+[[bin]]
+name = "source-riscv64-kernel"
+path = "bin/riscv64_kernel.rs"
+
+# 每个 bin 对应一个目标架构内核入口，Cargo 会分别生成 ELF。
+[[bin]]
+name = "source-loongarch64-kernel"
+path = "bin/loongarch64_kernel.rs"
+
+# dependencies 只保留 no_std 内核可接受的依赖，避免引入宿主环境假设。
+[dependencies]

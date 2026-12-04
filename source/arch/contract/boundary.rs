@@ -1,0 +1,7 @@
+// BoundaryMode 列出跨架构契约的互斥结果分支，match 时可以显式覆盖每种情况。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoundaryMode {
+    Inspect,
+    Prepare,
+    ApplyUnsafe,
+}
