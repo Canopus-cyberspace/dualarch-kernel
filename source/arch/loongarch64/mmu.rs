@@ -4,6 +4,7 @@ use crate::arch::contract::{
     BoundaryMode, HardwareReadiness, KernelMmuBlocker, KernelMmuRequest, KernelMmuState,
     ReadinessReason, UserMmuBlocker, UserMmuState,
 };
+use crate::core::mm::cow_refs::CowFrameRefs;
 use crate::core::mm::{
     BootFrameAllocator, FrameAllocError, MappingFlags, PageTableRoot, PhysFrame,
     ProcessMemoryAccess, UserAddressSpace, UserAddressSpaceLoadPlan, UserCopyError,
@@ -108,22 +109,13 @@ static mut KERNEL_ROOT_TABLE: RootPageTable = RootPageTable {
 // ACTIVE_USER_FRAME_ALLOCATOR 保存跨调用共享的状态，访问时必须保持初始化顺序和并发语义清晰。
 static ACTIVE_USER_FRAME_ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 
-macro_rules! cow_refcount_slots {
-    () => {
-        [const { AtomicUsize::new(0) }; COW_FRAME_REFCOUNT_SLOTS]
-    };
-}
-
 macro_rules! recycled_user_frame_slots {
     () => {
         [const { AtomicUsize::new(0) }; RECYCLED_USER_FRAME_SLOTS]
     };
 }
 
-// COW_FRAME_ADDRESS 保存跨调用共享的状态，访问时必须保持初始化顺序和并发语义清晰。
-static COW_FRAME_ADDRESS: [AtomicUsize; COW_FRAME_REFCOUNT_SLOTS] = cow_refcount_slots!();
-// COW_FRAME_REFS 保存跨调用共享的状态，访问时必须保持初始化顺序和并发语义清晰。
-static COW_FRAME_REFS: [AtomicUsize; COW_FRAME_REFCOUNT_SLOTS] = cow_refcount_slots!();
+static COW_FRAME_REFS: CowFrameRefs<COW_FRAME_REFCOUNT_SLOTS> = CowFrameRefs::new();
 // RECYCLED_USER_FRAMES 保存跨调用共享的状态，访问时必须保持初始化顺序和并发语义清晰。
 static RECYCLED_USER_FRAMES: [AtomicUsize; RECYCLED_USER_FRAME_SLOTS] =
     recycled_user_frame_slots!();
@@ -688,6 +680,7 @@ unsafe fn clone_user_leaf(
 ) -> Result<(), UserMapError> {
     let source_pte = source_entry.read_volatile();
     let frame_start = pte_phys(source_pte);
+    let frame = PhysFrame::new(frame_start).map_err(|_| UserMapError::NotReady)?;
     cow_retain_for_fork(frame_start)?;
     let flags = cow_shared_flags(source_pte);
     if !pte_is_cow(source_pte) {
@@ -697,7 +690,7 @@ unsafe fn clone_user_leaf(
         frames,
         destination_root,
         virtual_address,
-        PhysFrame::new(frame_start).map_err(|_| UserMapError::NotReady)?,
+        frame,
         flags,
     );
     if result.is_err() {
@@ -738,26 +731,11 @@ unsafe fn copy_frame_bytes(destination: PhysFrame, source: usize) {
     }
 }
 
-// cow_retain_for_fork 是 LoongArch64 页表管理 的辅助函数，负责 cow retain for fork 相关的状态更新或结果计算。
 fn cow_retain_for_fork(frame_start: usize) -> Result<(), UserMapError> {
-    let mut index = 0usize;
-    while index < COW_FRAME_REFCOUNT_SLOTS {
-        let address = COW_FRAME_ADDRESS[index].load(Ordering::Acquire);
-        if address == frame_start {
-            COW_FRAME_REFS[index].fetch_add(1, Ordering::AcqRel);
-            return Ok(());
-        }
-        if address == 0
-            && COW_FRAME_ADDRESS[index]
-                .compare_exchange(0, frame_start, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            COW_FRAME_REFS[index].store(2, Ordering::Release);
-            return Ok(());
-        }
-        index += 1;
-    }
-    Err(UserMapError::FrameExhausted)
+    COW_FRAME_REFS
+        .retain_for_fork(frame_start)
+        .then_some(())
+        .ok_or(UserMapError::FrameExhausted)
 }
 
 // 释放 user leaf mapping 持有的资源，避免页帧、fd 槽位或等待节点泄漏。
@@ -769,22 +747,9 @@ fn release_user_leaf_mapping(pte: usize) {
     }
 }
 
-// cow_release_frame 是 LoongArch64 页表管理 的辅助函数，负责 cow release frame 相关的状态更新或结果计算。
 fn cow_release_frame(frame_start: usize) {
-    let mut index = 0usize;
-    while index < COW_FRAME_REFCOUNT_SLOTS {
-        if COW_FRAME_ADDRESS[index].load(Ordering::Acquire) == frame_start {
-            let refs = COW_FRAME_REFS[index].load(Ordering::Acquire);
-            if refs <= 1 {
-                COW_FRAME_REFS[index].store(0, Ordering::Release);
-                COW_FRAME_ADDRESS[index].store(0, Ordering::Release);
-                recycle_user_frame_start(frame_start);
-            } else {
-                COW_FRAME_REFS[index].store(refs - 1, Ordering::Release);
-            }
-            return;
-        }
-        index += 1;
+    if COW_FRAME_REFS.release(frame_start) {
+        recycle_user_frame_start(frame_start);
     }
 }
 
@@ -832,31 +797,6 @@ fn recycle_user_frame_start(frame_start: usize) {
         }
         index += 1;
     }
-}
-
-// cow_forget_frame 是 LoongArch64 页表管理 的辅助函数，负责 cow forget frame 相关的状态更新或结果计算。
-fn cow_forget_frame(frame_start: usize) {
-    let mut index = 0usize;
-    while index < COW_FRAME_REFCOUNT_SLOTS {
-        if COW_FRAME_ADDRESS[index].load(Ordering::Acquire) == frame_start {
-            COW_FRAME_REFS[index].store(0, Ordering::Release);
-            COW_FRAME_ADDRESS[index].store(0, Ordering::Release);
-            return;
-        }
-        index += 1;
-    }
-}
-
-// cow_frame_ref_count 是 LoongArch64 页表管理 的辅助函数，负责 cow frame ref count 相关的状态更新或结果计算。
-fn cow_frame_ref_count(frame_start: usize) -> usize {
-    let mut index = 0usize;
-    while index < COW_FRAME_REFCOUNT_SLOTS {
-        if COW_FRAME_ADDRESS[index].load(Ordering::Acquire) == frame_start {
-            return COW_FRAME_REFS[index].load(Ordering::Acquire);
-        }
-        index += 1;
-    }
-    1
 }
 
 // active_user_root_start_for_map 是 LoongArch64 页表管理 的辅助函数，负责 active user root start for map 相关的状态更新或结果计算。

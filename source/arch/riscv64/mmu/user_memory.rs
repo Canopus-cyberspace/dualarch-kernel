@@ -444,8 +444,7 @@ unsafe fn resolve_active_cow_user_page(
 
     let old_frame = PhysFrame::new(pte_phys(raw)).map_err(|_| UserMapError::NotReady)?;
     let writable_flags = user_pte_flags(flags);
-    if cow_frame_ref_count(old_frame.start()) <= 1 {
-        cow_forget_frame(old_frame.start());
+    if COW_FRAME_REFS.try_unshare(old_frame.start()) {
         entry.write_volatile(leaf_pte(old_frame.start(), writable_flags));
         sfence_vma();
         return Ok(());
@@ -454,9 +453,9 @@ unsafe fn resolve_active_cow_user_page(
     let frames = active_user_frames_mut()?;
     let new_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
     copy_frame_bytes(new_frame, old_frame.start());
-    cow_release_frame(old_frame.start());
     entry.write_volatile(leaf_pte(new_frame.start(), writable_flags));
     sfence_vma();
+    cow_release_frame(old_frame.start());
     Ok(())
 }
 
