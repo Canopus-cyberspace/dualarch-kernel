@@ -583,9 +583,12 @@ impl SocketTable {
         }
     }
 
-    // reset 是 文件描述符层 的辅助函数，负责 reset 相关的状态更新或结果计算。
+    // Keep boot stack usage bounded by one element, independent of pool capacity.
+    #[inline(never)]
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.sockets.fill(Socket::empty());
+        self.packets.fill(SocketPacket::empty());
+        self.next_ephemeral_port = 49152;
     }
 
     // 返回 allocate packet 字段或派生状态，让调用方无需直接访问内部结构。

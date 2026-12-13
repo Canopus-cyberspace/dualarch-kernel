@@ -1094,9 +1094,8 @@ impl FdTable {
         }
     }
 
-    // reset 是 文件描述符层 的辅助函数，负责 reset 相关的状态更新或结果计算。
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.slots.fill(None);
     }
 
     // available_slots_below 是 文件描述符层 的辅助函数，负责 available slots below 相关的状态更新或结果计算。
@@ -1644,9 +1643,11 @@ impl OpenFileTable {
         }
     }
 
-    // reset 是 文件描述符层 的辅助函数，负责 reset 相关的状态更新或结果计算。
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.descriptions.fill(None);
+        self.ref_counts.fill(0);
+        self.flocks.fill(None);
+        self.record_locks.fill(None);
     }
 
     // allocate 是 文件描述符层 的辅助函数，负责 allocate 相关的状态更新或结果计算。
@@ -2277,7 +2278,38 @@ pub fn seek_offset(
 // 引入 tests 子模块，将tests 相关逻辑从当前入口拆开。
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+
+    #[test]
+    fn reset_live_pools_on_a_small_stack() {
+        // Allocate the pools on the test worker, as the kernel does in static
+        // storage. Only reset runs on the deliberately small stack.
+        static EMPTY_PIPES: PipeTable = PipeTable::new();
+        static EMPTY_SOCKETS: SocketTable = SocketTable::new();
+        let mut pipes = PipeTable::new();
+        let mut sockets = SocketTable::new();
+        let (_, _, writer) = pipes.create(false).unwrap();
+        assert_eq!(pipes.write(writer, b"dirty"), Ok(5));
+        let (_, tx, _, _) = sockets
+            .create_pair(SocketType::Stream, 0, false, SocketPeerCredentials::root())
+            .unwrap();
+        assert_eq!(sockets.send_to(tx, b"queued", None), Ok(6));
+
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn_scoped(scope, || {
+                    pipes.reset();
+                    sockets.reset();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+        assert!(pipes == EMPTY_PIPES);
+        assert!(sockets == EMPTY_SOCKETS);
+    }
 
     // regular_description 是 文件描述符层 的辅助函数，负责 regular description 相关的状态更新或结果计算。
     fn regular_description(inode: u32) -> OpenFileDescription {

@@ -21,9 +21,13 @@ impl PipeTable {
         }
     }
 
-    // reset 是 文件描述符层 的辅助函数，负责 reset 相关的状态更新或结果计算。
+    // Keep boot stack usage bounded by one element, independent of pool capacity.
+    #[inline(never)]
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.pipes.fill(Pipe::empty());
+        self.blocks.fill([0; PIPE_BUFFER_BLOCK_BYTES]);
+        self.block_used.fill(false);
+        self.next_free_block = 0;
     }
 
     // create 是 文件描述符层 的辅助函数，负责 create 相关的状态更新或结果计算。

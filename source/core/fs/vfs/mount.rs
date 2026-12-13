@@ -17,9 +17,9 @@ impl VfsMountTable {
         }
     }
 
-    // reset 是 VFS 的辅助函数，负责 reset 相关的状态更新或结果计算。
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.records.fill(VfsMountRecord::empty());
+        self.used.fill(false);
     }
 
     // 处理 mount 的路径语义，保证 VFS 命名空间和当前工作目录保持一致。

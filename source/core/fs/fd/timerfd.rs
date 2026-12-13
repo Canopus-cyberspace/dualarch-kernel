@@ -18,9 +18,8 @@ impl TimerFdTable {
         }
     }
 
-    // reset 是 文件描述符层 的辅助函数，负责 reset 相关的状态更新或结果计算。
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.timers.fill(TimerFd::empty());
     }
 
     // create 是 文件描述符层 的辅助函数，负责 create 相关的状态更新或结果计算。

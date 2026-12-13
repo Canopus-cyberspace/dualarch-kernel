@@ -89,9 +89,10 @@ impl InotifyTable {
         }
     }
 
-    // reset 是 文件描述符层 的辅助函数，负责 reset 相关的状态更新或结果计算。
+    #[inline(never)]
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.instances.fill(InotifyInstance::empty());
+        self.next_cookie = 1;
     }
 
     // create 是 文件描述符层 的辅助函数，负责 create 相关的状态更新或结果计算。

@@ -92,9 +92,9 @@ impl EpollTable {
         }
     }
 
-    // reset 是 文件描述符层 的辅助函数，负责 reset 相关的状态更新或结果计算。
+    #[inline(never)]
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.epolls.fill(Epoll::empty());
     }
 
     // 返回 create 字段或派生状态，让调用方无需直接访问内部结构。
