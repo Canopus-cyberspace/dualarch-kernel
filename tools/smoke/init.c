@@ -93,6 +93,34 @@ static void check_memory_stats(long frames, long free_pages) {
     check(counted == free_pages, "sum of buddy lists");
 }
 
+static unsigned long free_frames(void) {
+    unsigned long info[16];
+    check(call(179, (long)info, 0, 0) == 0, "sysinfo during unmap");
+    return info[5] / 4096;
+}
+
+static void check_sparse_unmap(void) {
+    // Two new root entries on either side of 8 GiB, each with two tables.
+    const long boundary = 8L << 30;
+    const long base = boundary - 2 * 4096;
+    const unsigned long before = free_frames();
+    long addr = call6(222, base, 3 * 4096, 3, 0x108022, -1, 0);
+    check(addr == base, "fixed populate across root entries");
+    volatile unsigned char *pages = (volatile unsigned char *)addr;
+    pages[0] = 17;
+    pages[8192] = 29;
+    check(free_frames() + 7 == before, "three leaves and four page tables");
+    check(call(215, base + 4096, 4096, 0) == 0, "punch middle page");
+    check(free_frames() + 6 == before, "retain populated tables");
+    check(pages[0] == 17 && pages[8192] == 29, "neighbors after partial unmap");
+    check(call(215, base, 4096, 0) == 0, "drop left branch");
+    check(free_frames() + 3 == before, "reclaim empty left tables");
+    check(pages[8192] == 29, "right branch still present");
+    check(call(226, boundary, 4096, 0) == 0, "protect last page");
+    check(call(215, base, 3 * 4096, 0) == 0, "unmap hole and protected leaf");
+    check(free_frames() == before, "no leaked page tables");
+}
+
 static void check_memory(void) {
     for (long i = 0; i < 17; i++) {
         check(bss[i * 4096] == 0, "zero-filled ELF pages");
@@ -131,6 +159,7 @@ void _start(void) {
     check(call(116, 9, 0, 0) == n - 5, "independent stream");
 
     check_memory();
+    check_sparse_unmap();
     long fd = call(56, -100, (long)"/proc/dualarch", 0); // openat
     check(fd >= 0, "open stats");
     long total = 0;

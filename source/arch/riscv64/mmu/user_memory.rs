@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::mm::user_tables::{self, Entry as UserEntry};
 
 /// 系统调用代码用来访问当前活动用户页表的句柄。
 // ActiveUserMemory 是 RISC-V 页表管理 的状态载体，字段组合表达需要一起维护的不变量。
@@ -640,18 +641,15 @@ unsafe fn unmap_active_user_pages(start: usize, byte_len: usize) -> Result<(), U
     if start >= USER_TOP || end > USER_TOP {
         return Err(UserMapError::InvalidRange);
     }
-    let root_frame = active_user_root()?.frame();
-
-    let mut page = start;
-    while page < end {
-        if let Some(entry) = active_user_leaf_entry(root_frame, page)? {
-            let raw = entry.read_volatile();
-            release_user_leaf_mapping(raw);
-            entry.write_volatile(0);
-        }
-        page += PAGE_SIZE;
-    }
-
+    let root = active_user_root()?;
+    user_tables::unmap(
+        root.frame(),
+        start,
+        end,
+        decode_user_entry,
+        release_user_leaf_mapping,
+        recycle_user_frame_start,
+    )?;
     sfence_vma();
     Ok(())
 }
@@ -716,32 +714,28 @@ unsafe fn active_user_page_mapped(
     }
 }
 
-// active_user_leaf_entry 是 RISC-V 页表管理 的辅助函数，负责 active user leaf entry 相关的状态更新或结果计算。
+fn decode_user_entry(raw: usize, level: usize) -> Result<UserEntry, UserMapError> {
+    if raw & PTE_V == 0 {
+        return Ok(UserEntry::Absent);
+    }
+    if pte_is_leaf(raw) || pte_is_protected_user_leaf(raw, level) {
+        return if level == 0 && raw & PTE_U != 0 {
+            Ok(UserEntry::Leaf)
+        } else {
+            Err(UserMapError::Unsupported)
+        };
+    }
+    if level == 0 || pte_phys(raw) == 0 {
+        return Err(UserMapError::Unsupported);
+    }
+    Ok(UserEntry::Table(pte_phys(raw)))
+}
+
 unsafe fn active_user_leaf_entry(
-    root_frame: PhysFrame,
+    root: PhysFrame,
     address: usize,
 ) -> Result<Option<*mut usize>, UserMapError> {
-    let mut table = root_frame.start() as *mut usize;
-    let mut level = 2usize;
-    loop {
-        let entry = table.add(level_index(address, level));
-        let raw = entry.read_volatile();
-        if raw & PTE_V == 0 {
-            return Ok(None);
-        }
-        if pte_is_leaf(raw) || pte_is_protected_user_leaf(raw, level) {
-            if level == 0 && raw & PTE_U != 0 {
-                return Ok(Some(entry));
-            }
-            return Err(UserMapError::Unsupported);
-        }
-        if level == 0 {
-            return Ok(None);
-        }
-
-        table = pte_phys(raw) as *mut usize;
-        level -= 1;
-    }
+    user_tables::leaf_entry(root, address, decode_user_entry)
 }
 
 // 将 zeroed user page range allocating 映射为调用方需要的错误码或状态。

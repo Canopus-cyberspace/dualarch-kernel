@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::mm::user_tables::{self, Entry as UserEntry};
 
 // ActiveUserMemory 是 LoongArch64 页表管理 的状态载体，字段组合表达需要一起维护的不变量。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -483,9 +484,8 @@ unsafe fn map_active_zeroed_user_pages_with_flags(
             Ok(())
         })();
         if let Err(error) = result {
-            if page > start {
-                unmap_active_user_pages(start, page - start)?;
-            }
+            // A failed insertion may have installed just its parent table.
+            unmap_active_user_pages(start, page - start + PAGE_SIZE)?;
             return Err(error);
         }
         page += PAGE_SIZE;
@@ -563,14 +563,14 @@ unsafe fn protect_active_user_pages_with_flags(
 unsafe fn unmap_active_user_pages(start: usize, byte_len: usize) -> Result<(), UserMapError> {
     let end = validate_aligned_user_range(start, byte_len)?;
     let root = active_user_root()?;
-    let mut page = start;
-    while page < end {
-        if let Some(entry) = active_user_leaf_entry(root.frame(), page)? {
-            release_user_leaf_mapping(entry.read_volatile());
-            entry.write_volatile(0);
-        }
-        page += PAGE_SIZE;
-    }
+    user_tables::unmap(
+        root.frame(),
+        start,
+        end,
+        decode_user_entry,
+        release_user_leaf_mapping,
+        recycle_user_frame_start,
+    )?;
     flush_tlb_after_user_mapping();
     Ok(())
 }
@@ -632,31 +632,28 @@ unsafe fn active_user_page_mapped(root: PhysFrame, address: usize) -> Result<boo
         != 0)
 }
 
-// active_user_leaf_entry 是 LoongArch64 页表管理 的辅助函数，负责 active user leaf entry 相关的状态更新或结果计算。
+fn decode_user_entry(raw: usize, level: usize) -> Result<UserEntry, UserMapError> {
+    if raw == 0 {
+        return Ok(UserEntry::Absent);
+    }
+    if pte_is_leaf(raw) {
+        return if level == 0 && raw & PTE_PLV_MASK == PTE_PLV_USER {
+            Ok(UserEntry::Leaf)
+        } else {
+            Err(UserMapError::Unsupported)
+        };
+    }
+    if level == 0 || pte_phys(raw) == 0 {
+        return Err(UserMapError::Unsupported);
+    }
+    Ok(UserEntry::Table(pte_phys(raw)))
+}
+
 unsafe fn active_user_leaf_entry(
     root: PhysFrame,
     address: usize,
 ) -> Result<Option<*mut usize>, UserMapError> {
-    let mut table = root.start() as *mut usize;
-    let mut level = USER_ROOT_LEVEL;
-    loop {
-        let entry = table.add(level_index(address, level));
-        let raw = entry.read_volatile();
-        if raw == 0 {
-            return Ok(None);
-        }
-        if pte_is_leaf(raw) {
-            if level == 0 && raw & PTE_PLV_MASK == PTE_PLV_USER {
-                return Ok(Some(entry));
-            }
-            return Err(UserMapError::Unsupported);
-        }
-        if level == 0 {
-            return Ok(None);
-        }
-        table = pte_phys(raw) as *mut usize;
-        level -= 1;
-    }
+    user_tables::leaf_entry(root, address, decode_user_entry)
 }
 
 // active_user_root 是 LoongArch64 页表管理 的辅助函数，负责 active user root 相关的状态更新或结果计算。

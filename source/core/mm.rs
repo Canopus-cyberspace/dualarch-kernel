@@ -4,6 +4,7 @@
 pub mod address_space;
 pub(crate) mod buddy;
 pub(crate) mod cow_refs;
+pub(crate) mod user_tables;
 // 引入 fault 子模块，将fault 相关逻辑从当前入口拆开。
 pub mod fault;
 // 引入 foundation 子模块，将foundation 相关逻辑从当前入口拆开。
