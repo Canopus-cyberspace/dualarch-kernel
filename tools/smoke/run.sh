@@ -58,6 +58,8 @@ for arch in riscv64 loongarch64; do
             tail -n 37 "$work/serial"
             [[ $status == 0 || $status == 124 ]]
             grep -Fq "$expected" "$work/serial"
+            grep -Fq 'dualarch: exec errors PASS' "$work/serial"
+            grep -Fq 'dualarch: prefault PASS' "$work/serial"
             grep -Fq 'dualarch: fork COW PASS' "$work/serial"
             grep -Fq 'dualarch: smoke PASS' "$work/serial"
             total=$(awk '$1 == "frames_total" { print $2 }' "$work/serial" | tr -d '\r')

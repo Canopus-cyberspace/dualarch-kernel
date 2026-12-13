@@ -94,7 +94,10 @@ static void check_memory_stats(long frames, long free_pages) {
 }
 
 static unsigned long free_frames(void) {
-    unsigned long info[16];
+    // sysinfo samples RAM before its copy_to_user. Break stack COW on both
+    // ends first, even if the child runs before the parent writes its status.
+    volatile unsigned long info[16];
+    info[0] = info[15] = 0;
     check(call(179, (long)info, 0, 0) == 0, "sysinfo during unmap");
     return info[5] / 4096;
 }
@@ -121,6 +124,52 @@ static void check_sparse_unmap(void) {
     check(free_frames() == before, "no leaked page tables");
 }
 
+static void check_exec_errors(void) {
+    const char *missing = "/missing-exec";
+    const char *args[66];
+    for (int i = 0; i < 65; i++) args[i] = "x";
+    args[65] = 0;
+    check(call(221, (long)missing, (long)args, 0) == -7, "exec argv limit");
+    args[64] = 0;
+    check(call(221, (long)missing, (long)args, -1) == -14, "exec invalid envp");
+    check(call(221, (long)missing, (long)args, 0) == -2, "exec 64 args then ENOENT");
+    check(call(221, (long)missing, 0, 0) == -2, "exec snapshot reuse");
+    print("dualarch: exec errors PASS\n");
+}
+
+static void check_prefault(void) {
+    const unsigned long before = free_frames();
+    const long len = 5 * 4096;
+    long addr = call6(222, 0, len, 3, 0x22, -1, 0);
+    check(addr > 0, "prefault mapping");
+    volatile unsigned char *data = (volatile unsigned char *)addr;
+    unsigned char resident[5] = {0};
+    data[4096] = 91;
+    check(call(232, addr, len, (long)resident) == 0, "initial mincore");
+    check(!resident[0] && resident[1] && !resident[2] && !resident[3] && !resident[4],
+          "initial sparse pages");
+    check(call(233, addr, 8193, 22) == 0, "populate read rounded range");
+    check(call(232, addr, len, (long)resident) == 0, "mincore after read");
+    check(resident[0] && resident[1] && resident[2] && !resident[3] && !resident[4],
+          "only requested pages prefaulted");
+    check(data[4096] == 91 && data[8192] == 0, "prefault preserves content");
+    check(call(226, addr + 12288, 4096, 1) == 0, "make read-only");
+    check(call(233, addr + 12288, 4096, 23) == -22, "reject read-only write");
+    check(call(232, addr, len, (long)resident) == 0 && !resident[3],
+          "permission failure leaves hole");
+    check(call(233, addr + 12288, 4096, 22) == 0, "populate read-only");
+    check(call(233, addr + 16384, 4096, 23) == 0, "populate writable");
+    check(call(232, addr, len, (long)resident) == 0 && resident[3] && resident[4],
+          "read and write residency");
+    check(call(233, addr, 4096, 4) == 0, "discard first page");
+    check(call(232, addr, len, (long)resident) == 0 && !resident[0] && resident[1],
+          "discard preserves neighbor");
+    check(call(215, addr, len, 0) == 0, "unmap populated range");
+    check(call(233, addr, 4096, 22) == -12, "unmapped populate");
+    check(free_frames() == before, "prefault frame balance");
+    print("dualarch: prefault PASS\n");
+}
+
 static void check_fork_cow(void) {
     const unsigned long before = free_frames();
     const long len = 3 * 4096;
@@ -134,7 +183,13 @@ static void check_fork_cow(void) {
     check(pid >= 0, "fork");
     if (pid == 0) {
         check(data[0] == 13 && data[4096] == 19, "child inherited pages");
+        unsigned long shared = free_frames();
+        check(call(233, addr, 4096, 22) == 0, "prefault shared read");
+        check(free_frames() == shared, "read keeps COW");
+        check(call(233, addr, 4096, 23) == 0, "write breaks COW");
+        check(free_frames() + 1 == shared && data[0] == 13, "prefault private copy");
         data[0] = 43;
+        check(free_frames() + 1 == shared, "no second copy");
         check(data[0] == 43, "child private page");
         check(call(215, addr + 4096, 4096, 0) == 0, "child unmap shared page");
         call(93, 37, 0, 0);
@@ -193,6 +248,8 @@ void _start(void) {
 
     check_memory();
     check_sparse_unmap();
+    check_exec_errors();
+    check_prefault();
     check_fork_cow();
     long fd = call(56, -100, (long)"/proc/dualarch", 0); // openat
     check(fd >= 0, "open stats");

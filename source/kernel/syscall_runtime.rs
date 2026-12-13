@@ -60,6 +60,7 @@ use crate::official::user_output::{write_user_fd, UserOutputError};
 mod exec_runtime;
 // 引入 path_resolution 子模块，将path_resolution 相关逻辑从当前入口拆开。
 mod path_resolution;
+pub(crate) mod prefault;
 // 引入 runtime_nodes 子模块，将runtime_nodes 相关逻辑从当前入口拆开。
 mod runtime_nodes;
 // 引入 vfs_backend 子模块，将vfs_backend 相关逻辑从当前入口拆开。

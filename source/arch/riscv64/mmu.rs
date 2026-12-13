@@ -9,21 +9,16 @@ use crate::arch::contract::{
     BoundaryMode, HardwareReadiness, KernelMmuBlocker, KernelMmuRequest, KernelMmuState,
     ReadinessReason, UserMmuBlocker, UserMmuState,
 };
-use crate::core::mm::buddy::{recycle_user_frame, recycle_user_frame_start, Reservation};
-use crate::core::mm::buddy;
+use crate::core::mm::buddy::{self, recycle_user_frame, recycle_user_frame_start, Reservation};
 use crate::core::mm::{
     BootFrameAllocator, FrameAllocError, MappingFlags, PageTableRoot, PhysFrame,
     ProcessMemoryAccess, UserAddressSpace, UserAddressSpaceLoadPlan, UserCopyError,
-    UserFaultAccess, UserFaultDisposition, UserLoadSegment, UserMapError, UserMappedRegionSet,
+    UserFaultAccess, UserLoadSegment, UserMapError, UserMappedRegionSet,
     UserMemoryBlocker, UserMemoryMapper, UserMemoryReader, UserMemoryRegion, UserMemoryWriter,
     PAGE_SIZE,
 };
-use crate::core::syscall::SyscallError;
-use crate::core::task::{
-    single_classify_user_page_fault, single_mark_shared_file_page_dirty,
-    single_user_shared_file_vma_at, Pid,
-};
-use crate::kernel::syscall_runtime::resolve_shared_file_user_page_fault;
+use crate::core::task::{single_mark_shared_file_page_dirty, single_user_shared_file_vma_at, Pid};
+use crate::kernel::syscall_runtime::prefault;
 
 // SV39_MODE 表示 ABI 标志位或掩码，解析用户选项时用它拆分权限和行为。
 #[cfg(target_arch = "riscv64")]

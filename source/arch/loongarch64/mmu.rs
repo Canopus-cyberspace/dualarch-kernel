@@ -2,21 +2,16 @@ use crate::arch::contract::{
     BoundaryMode, HardwareReadiness, KernelMmuBlocker, KernelMmuRequest, KernelMmuState,
     ReadinessReason, UserMmuBlocker, UserMmuState,
 };
-use crate::core::mm::buddy::{recycle_user_frame, recycle_user_frame_start, Reservation};
-use crate::core::mm::buddy;
+use crate::core::mm::buddy::{self, recycle_user_frame, recycle_user_frame_start, Reservation};
 use crate::core::mm::{
     BootFrameAllocator, FrameAllocError, MappingFlags, PageTableRoot, PhysFrame,
     ProcessMemoryAccess, UserAddressSpace, UserAddressSpaceLoadPlan, UserCopyError,
-    UserFaultAccess, UserFaultDisposition, UserLoadSegment, UserMapError, UserMappedRegionSet,
+    UserLoadSegment, UserMapError, UserMappedRegionSet,
     UserMemoryBlocker, UserMemoryMapper, UserMemoryReader, UserMemoryRegion, UserMemoryWriter,
     PAGE_SIZE,
 };
-use crate::core::syscall::SyscallError;
-use crate::core::task::{
-    single_classify_user_page_fault, single_mark_shared_file_page_dirty,
-    single_user_shared_file_vma_at, Pid,
-};
-use crate::kernel::syscall_runtime::resolve_shared_file_user_page_fault;
+use crate::core::task::{single_mark_shared_file_page_dirty, single_user_shared_file_vma_at, Pid};
+use crate::kernel::syscall_runtime::prefault;
 
 // LOONGARCH_ROOT_ENTRIES 是LoongArch64 页表管理依赖的固定常量，集中定义可以避免同一数值在多处漂移。
 const LOONGARCH_ROOT_ENTRIES: usize = 512;

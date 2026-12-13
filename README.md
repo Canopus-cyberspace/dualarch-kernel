@@ -43,6 +43,12 @@ RISC-V 通过设备树获得可用区间，并限制在内核映射窗口内。L
 
 宿主测试用一个独立页位图对照 5 万次混合操作，并验证 16384 页全部回收后能合并回原来的大块。用户态程序交替使用按需映射和预填充，检查归还后的清零、页间隔离和三种统计接口的一致性。另一个用例跨越 8 GiB 边界映射 3 个数据页，逐步撤销中间页、左分支和受保护的右分支，检查额外占用帧数从 7 依次降到 6、3、0。
 
+## 用户页预取
+
+`madvise` 的 `MADV_POPULATE_READ` 和 `MADV_POPULATE_WRITE` 通过[共享缺页处理路径](source/kernel/syscall_runtime/prefault.rs)检查 VMA 权限和实际页表权限，处理缺页后重新验证地址翻译。读预取保留写时复制关系，写预取提前拆分共享的私有页，不向用户地址写入测试数据。范围中出现错误会停止处理，之前成功调入的页可能保留。
+
+[回归程序](tools/smoke/init.c)用 `mincore` 逐页核对驻留状态，也检查长度取整、只读页写预取失败、`MADV_DONTNEED` 之后的空洞和相邻数据。该测试覆盖匿名映射，文件映射的完整异常语义仍待验证。
+
 ## Fork 写时复制
 
 - **页帧所有权。**[页描述符](source/core/mm/buddy.rs)在原有的对齐空隙内存放 16 位引用计数，结构大小仍为 12 字节。分配时引用数为 1，fork 为每个子映射增加一次引用，子映射安装失败时撤回。物理页号直接索引描述符，所有受管页都能登记共享关系。单帧最多支持 65535 个引用，溢出时拒绝新增引用。
@@ -50,17 +56,23 @@ RISC-V 通过设备树获得可用区间，并限制在内核映射窗口内。L
 - **架构边界。**[RISC-V](source/arch/riscv64/mmu/user_memory.rs) 和 [LoongArch64](source/arch/loongarch64/mmu/user_memory.rs) 各自维护 PTE 编码和 TLB 刷新。分配器锁保护引用计数和空闲链表，页表修改仍遵循当前内核的单核执行模型。
 - **可观察性。**`/proc/dualarch` 中的 `frames_shared` 是当前至少有两个引用的页帧数量。`cow_retains` 累计成功登记的子映射引用，包含后续回滚的登记。`cow_copies` 只计写入时实际复制的页数。
 
+## 系统调用栈与 exec 参数
+
+`SyscallOutcome` 通过编译期断言限制在 256 字节以内。`execve` 和 `execveat` 需要的路径、参数和环境变量保存在[独占快照](source/core/syscall/exec_storage.rs)中。当前单核同步执行路径一次持有一份快照，重入返回 `EBUSY`。句柄释放时清空全部缓冲区，包括复制中断时写入的部分数据。原有容量为 64 项参数和 64 项环境变量，每项使用 512 字节缓冲区。
+
+回归程序连续提交参数超限、无效环境指针和不存在的路径，核对 `E2BIG`、`EFAULT`、`ENOENT` 并确认下一次调用能复用快照。宿主测试不链接裸机入口，Cargo 默认给测试线程预留 32 MiB 栈空间，显式指定的 `RUST_MIN_STACK` 优先。
+
 ## 构建
 
-在 Linux 或 WSL 安装 Bash、Make 和 Rust。以下命令生成 `kernel-rv` 与 `kernel-la`，并运行 72 项宿主测试。VFS 测试使用较大栈数组，内存紧张时可用 `CARGO_BUILD_JOBS=1 make all` 串行构建。
+在 Linux 或 WSL 安装 Bash、Make 和 Rust。以下命令生成 `kernel-rv` 与 `kernel-la`，并运行 77 项宿主测试。VFS 测试使用较大栈数组，内存紧张时可用 `CARGO_BUILD_JOBS=1 make all` 串行构建。
 
 ```bash
 rustup target add riscv64gc-unknown-none-elf loongarch64-unknown-none
 make all
-RUST_MIN_STACK=33554432 cargo test --locked --lib
+cargo test --locked
 ```
 
-[用户态回归脚本](tools/smoke/run.sh)还需要支持两种架构的 Clang、LLD、QEMU system、e2fsprogs 和 GNU coreutils。已在 WSL 下通过四组启动测试。镜像在临时目录中创建，无需挂载磁盘或使用管理员权限。
+[用户态回归脚本](tools/smoke/run.sh)还需要支持两种架构的 Clang、LLD、QEMU system、e2fsprogs 和 GNU coreutils。镜像在临时目录中创建，无需挂载磁盘或使用管理员权限。
 
 ```bash
 make smoke

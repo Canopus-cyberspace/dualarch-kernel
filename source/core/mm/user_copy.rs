@@ -55,6 +55,11 @@ pub enum UserMapError {
 
 // UserMemoryMapper 抽象内存管理需要调用的能力，调用方依赖接口而不是绑定具体后端。
 pub trait UserMemoryMapper {
+    /// Make a user page accessible without loading or storing user bytes.
+    fn prefault_user_page(&self, _page: usize, _write: bool) -> Result<(), UserMapError> {
+        Err(UserMapError::Unsupported)
+    }
+
     // 将 zeroed user pages 映射为调用方需要的错误码或状态。
     fn map_zeroed_user_pages(&self, start: usize, byte_len: usize) -> Result<(), UserMapError>;
 

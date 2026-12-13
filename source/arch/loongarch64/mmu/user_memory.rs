@@ -56,6 +56,16 @@ impl ProcessMemoryAccess for ActiveUserMemory {
 
 // 为 ActiveUserMemory 实现 UserMemoryMapper，让该类型满足上层抽象接口。
 impl UserMemoryMapper for ActiveUserMemory {
+    fn prefault_user_page(&self, page: usize, write: bool) -> Result<(), UserMapError> {
+        if page >= USER_TOP || page % PAGE_SIZE != 0 {
+            return Err(UserMapError::InvalidRange);
+        }
+        let root = active_user_root()?.frame().start();
+        prefault::populate(self, page, write, || unsafe {
+            translate_user_access(root, page, write)
+        })
+    }
+
     // 将 zeroed user pages 映射为调用方需要的错误码或状态。
     fn map_zeroed_user_pages(&self, start: usize, byte_len: usize) -> Result<(), UserMapError> {
         unsafe { map_active_zeroed_user_pages_with_flags(start, byte_len, MappingFlags::USER_DATA) }
@@ -297,69 +307,13 @@ unsafe fn translate_user_access_or_resolve(
     match translate_user_access(root_start, address, write) {
         Ok(physical_address) => Ok(physical_address),
         Err(UserCopyError::NotMapped) | Err(UserCopyError::PermissionDenied) => {
-            resolve_active_user_copy_fault(address, write)?;
+            prefault::copy_fault(&ActiveUserMemory, address, prefault::access(write))?;
             translate_user_access(root_start, address, write)
         }
         Err(error) => Err(error),
     }
 }
 
-// 把 active user copy fault 中的外部标识解析成 LoongArch64 页表管理 可以操作的内部对象。
-unsafe fn resolve_active_user_copy_fault(address: usize, write: bool) -> Result<(), UserCopyError> {
-    let access = if write {
-        UserFaultAccess::Write
-    } else {
-        UserFaultAccess::Read
-    };
-    match single_classify_user_page_fault(address, access) {
-        UserFaultDisposition::MappedRegion {
-            page_start,
-            flags,
-            backing,
-        } => {
-            if access == UserFaultAccess::Write {
-                match resolve_active_cow_user_page(page_start, flags) {
-                    Ok(()) => return Ok(()),
-                    Err(UserMapError::PermissionDenied) | Err(UserMapError::Unsupported) => {}
-                    Err(error) => return Err(user_map_error_to_copy(error)),
-                }
-                match resolve_active_shared_file_write_user_page(page_start, flags) {
-                    Ok(()) => return Ok(()),
-                    Err(UserMapError::PermissionDenied) | Err(UserMapError::Unsupported) => {}
-                    Err(error) => return Err(user_map_error_to_copy(error)),
-                }
-            }
-            match resolve_shared_file_user_page_fault(&ActiveUserMemory, page_start, access, flags)
-            {
-                Ok(()) => return Ok(()),
-                Err(SyscallError::Unsupported) => {}
-                Err(_) => return Err(UserCopyError::NotMapped),
-            }
-            if !backing.can_zero_fill() {
-                return Err(UserCopyError::NotMapped);
-            }
-            match map_active_zeroed_user_pages_with_flags(page_start, PAGE_SIZE, flags) {
-                Ok(()) | Err(UserMapError::AlreadyMapped) => Ok(()),
-                Err(error) => Err(user_map_error_to_copy(error)),
-            }
-        }
-        UserFaultDisposition::PermissionDenied { .. } => Err(UserCopyError::PermissionDenied),
-        UserFaultDisposition::InvalidAddress => Err(UserCopyError::NotMapped),
-    }
-}
-
-// 把 user map error to copy 压缩成稳定错误编码，供日志、状态寄存器或 errno 路径使用。
-const fn user_map_error_to_copy(error: UserMapError) -> UserCopyError {
-    match error {
-        UserMapError::AddressOverflow => UserCopyError::AddressOverflow,
-        UserMapError::InvalidRange => UserCopyError::InvalidUserRange,
-        UserMapError::PermissionDenied => UserCopyError::PermissionDenied,
-        UserMapError::AlreadyMapped
-        | UserMapError::FrameExhausted
-        | UserMapError::NotReady
-        | UserMapError::Unsupported => UserCopyError::NotMapped,
-    }
-}
 
 // 将 active user page with bytes 映射为调用方需要的错误码或状态。
 unsafe fn map_active_user_page_with_bytes(
