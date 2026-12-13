@@ -81,7 +81,18 @@ pub fn discover_boot_memory(boot: EarlyBootInfo, layout: KernelLayout) -> BootMe
     }
 
     match unsafe { discover_fdt_memory(fdt, layout) } {
-        Ok(range) => BootMemory::UsableRange(range),
+        Ok(range) => {
+            // Sv39 maps one GiB of RAM. Keep the firmware tree and the
+            // unmapped high tail out of the allocator, even with -m 2G.
+            let mut end = range.end().min(super::mmu::KERNEL_IDENTITY_END);
+            if range.contains(fdt) {
+                end = end.min(align_down(fdt, PAGE_SIZE));
+            }
+            match PhysRange::new(range.start(), end) {
+                Ok(usable) => BootMemory::UsableRange(usable),
+                Err(_) => BootMemory::NotReady(BootMemoryBlocker::NoUsableFramesAfterKernel),
+            }
+        }
         Err(blocker) => BootMemory::NotReady(blocker),
     }
 }

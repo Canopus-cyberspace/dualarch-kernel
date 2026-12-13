@@ -238,6 +238,7 @@ pub enum FrameAllocError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootFrameAllocator {
     Ready { next: usize, end: usize },
+    Managed,
     NotReady(FrameAllocatorBlocker),
 }
 
@@ -268,6 +269,7 @@ impl BootFrameAllocator {
                     Ok(frame)
                 }
             }
+            Self::Managed => super::buddy::allocate(),
             Self::NotReady(blocker) => Err(FrameAllocError::NotReady(*blocker)),
         }
     }

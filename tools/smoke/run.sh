@@ -49,7 +49,7 @@ for arch in riscv64 loongarch64; do
         status=0
         timeout 15s "qemu-system-$arch" -machine virt -smp 1 -m 1G -nographic \
             -no-reboot -kernel "$elf" "${args[@]}" > "$work/serial" 2>&1 || status=$?
-        tail -n 20 "$work/serial"
+        tail -n 33 "$work/serial"
         [[ $status == 0 || $status == 124 ]]
         grep -Fq "$expected" "$work/serial"
         grep -Fq 'dualarch: smoke PASS' "$work/serial"

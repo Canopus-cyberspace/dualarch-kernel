@@ -133,6 +133,12 @@ pub fn kernel_start(bsp: BspServices) -> ! {
     #[cfg(not(embedded_rootfs))]
     let boot_init_path = bsp.discover_boot_init_path();
 
+    if mmu.root().is_some() {
+        // SAFETY: the BSP returned exclusive RAM after the kernel image;
+        // the direct map is active and no user frames have been handed out.
+        unsafe { crate::core::mm::buddy::install(memory.frames_mut()) };
+    }
+
     match &boot_init_path {
         Ok(path) => {
             record_init_trace(path);

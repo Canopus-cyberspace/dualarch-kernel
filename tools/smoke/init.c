@@ -7,19 +7,26 @@
 #define TRAP "syscall 0"
 #endif
 
-static long call(long number, long x, long y, long z) {
+static long call6(long number, long x, long y, long z, long flags, long fd, long offset) {
     register long a0 asm(REG(0)) = x;
     register long a1 asm(REG(1)) = y;
     register long a2 asm(REG(2)) = z;
-    register long a3 asm(REG(3)) = 0;
+    register long a3 asm(REG(3)) = flags;
+    register long a4 asm(REG(4)) = fd;
+    register long a5 asm(REG(5)) = offset;
     register long a7 asm(REG(7)) = number;
-    asm volatile(TRAP : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a7) : "memory");
+    asm volatile(TRAP : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a7) : "memory");
     return a0;
+}
+
+static long call(long number, long x, long y, long z) {
+    return call6(number, x, y, z, 0, 0, 0);
 }
 
 #define print(s) call(64, 1, (long)(s), sizeof(s) - 1)
 
-static char buffer[1024];
+static char buffer[2048];
+static volatile unsigned char bss[17 * 4096];
 
 static int contains(long length, const char *text) {
     for (long i = 0; i < length; i++) {
@@ -33,6 +40,81 @@ static int contains(long length, const char *text) {
 #define check(condition, name) do { \
     if (!(condition)) { print("dualarch: FAIL " name "\n"); call(93, 1, 0, 0); __builtin_unreachable(); } \
 } while (0)
+
+static long metric(long length, const char *key) {
+    for (long i = 0; i < length; i++) {
+        if (i && buffer[i - 1] != '\n') continue;
+        long j = 0;
+        while (key[j] && i + j < length && buffer[i + j] == key[j]) j++;
+        if (key[j] || i + j >= length || buffer[i + j] != ' ') continue;
+        i += j;
+        while (i < length && buffer[i] == ' ') i++;
+        if (i == length || buffer[i] < '0' || buffer[i] > '9') return -1;
+        long result = 0;
+        while (i < length && buffer[i] >= '0' && buffer[i] <= '9')
+            result = result * 10 + buffer[i++] - '0';
+        return result;
+    }
+    return -1;
+}
+
+static long read_text(const char *path) {
+    long fd = call(56, -100, (long)path, 0);
+    check(fd >= 0, "open memory info");
+    long n = call(63, fd, (long)buffer, sizeof(buffer));
+    check(n > 0 && n < (long)sizeof(buffer), "memory info size");
+    check(call(57, fd, 0, 0) == 0, "close memory info");
+    return n;
+}
+
+static void check_memory_stats(long frames, long free_pages) {
+    unsigned long info[16];
+    check(call(179, (long)info, 0, 0) == 0, "sysinfo");
+    check(info[4] == (unsigned long)frames * 4096, "sysinfo total");
+    check(info[5] == (unsigned long)free_pages * 4096, "sysinfo free");
+    check((unsigned)info[13] == 1, "sysinfo unit");
+
+    long n = read_text("/proc/meminfo");
+    check(metric(n, "MemTotal:") == frames * 4, "meminfo total");
+    check(metric(n, "MemFree:") == free_pages * 4, "meminfo free");
+
+    n = read_text("/proc/buddyinfo");
+    const char prefix[] = "Node 0, zone   Normal";
+    check(contains(n, prefix), "buddy zone");
+    long i = sizeof(prefix) - 1, counted = 0;
+    for (long order = 0; order < 19; order++) {
+        while (i < n && buffer[i] == ' ') i++;
+        check(i < n && buffer[i] >= '0' && buffer[i] <= '9', "buddy order");
+        long count = 0;
+        while (i < n && buffer[i] >= '0' && buffer[i] <= '9')
+            count = count * 10 + buffer[i++] - '0';
+        counted += count << order;
+    }
+    check(counted == free_pages, "sum of buddy lists");
+}
+
+static void check_memory(void) {
+    for (long i = 0; i < 17; i++) {
+        check(bss[i * 4096] == 0, "zero-filled ELF pages");
+        bss[i * 4096] = (unsigned char)(i + 1);
+    }
+    for (int round = 0; round < 3; round++) {
+        // mmap: private anonymous, alternate demand paging and MAP_POPULATE.
+        long len = 64 * 4096;
+        long addr = call6(222, 0, len, 3, 0x22 | (round == 1 ? 0x8000 : 0), -1, 0);
+        check(addr > 0 && addr % 4096 == 0, "anonymous mmap");
+        volatile unsigned char *pages = (volatile unsigned char *)addr;
+        for (long i = 0; i < 64; i++) {
+            check(pages[i * 4096] == 0, "reused page not zeroed");
+            pages[i * 4096] = (unsigned char)(i + 1);
+        }
+        for (long i = 0; i < 64; i++)
+            check(pages[i * 4096] == i + 1, "aliased anonymous frames");
+        check(call(215, addr, len, 0) == 0, "munmap");
+    }
+    for (long i = 0; i < 17; i++)
+        check(bss[i * 4096] == i + 1, "ELF page lifetime");
+}
 
 void _start(void) {
     print("dualarch: userspace init\n");
@@ -48,6 +130,7 @@ void _start(void) {
     check(call(116, 3, (long)buffer, sizeof(buffer)) == 0, "history cleared");
     check(call(116, 9, 0, 0) == n - 5, "independent stream");
 
+    check_memory();
     long fd = call(56, -100, (long)"/proc/dualarch", 0); // openat
     check(fd >= 0, "open stats");
     long total = 0;
@@ -61,6 +144,12 @@ void _start(void) {
     check(contains(total, "syscalls ") && contains(total, "cache_fills ") &&
           contains(total, "timer_interrupts "), "stats contents");
     call(64, 1, (long)buffer, total);
+    check(metric(total, "frames_released") >= 192, "unmap releases");
+    check(metric(total, "buddy_batches") > 0, "ELF batch allocation");
+    check(metric(total, "buddy_merges") > 0, "physical frame coalescing");
+    check(metric(total, "buddy_invalid_frees") == 0, "invalid frame release");
+    check(metric(total, "buddy_failures") == 0, "frame exhaustion");
+    check_memory_stats(metric(total, "frames_total"), metric(total, "frames_free"));
     fd = call(56, -100, (long)"/probe", 0);
     check(fd >= 0, "open ext4 file");
     n = call(63, fd, (long)buffer, sizeof(buffer));

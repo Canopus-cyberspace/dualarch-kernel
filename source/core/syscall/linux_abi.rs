@@ -660,10 +660,6 @@ pub(super) const CLD_EXITED: i32 = 1;
 pub(super) const CLD_KILLED: i32 = 2;
 // LINUX_SYSINFO_SIZE 固定长度或数量边界，相关检查统一引用这个约束。
 pub(super) const LINUX_SYSINFO_SIZE: usize = 112;
-// SYSINFO_TOTAL_RAM 是系统调用兼容层依赖的固定常量，集中定义可以避免同一数值在多处漂移。
-pub(super) const SYSINFO_TOTAL_RAM: u64 = 64 * 1024 * 1024;
-// SYSINFO_FREE_RAM 是系统调用兼容层依赖的固定常量，集中定义可以避免同一数值在多处漂移。
-pub(super) const SYSINFO_FREE_RAM: u64 = 32 * 1024 * 1024;
 // SYSINFO_SHARED_RAM 是系统调用兼容层依赖的固定常量，集中定义可以避免同一数值在多处漂移。
 pub(super) const SYSINFO_SHARED_RAM: u64 = 0;
 // SYSINFO_BUFFER_RAM 是系统调用兼容层依赖的固定常量，集中定义可以避免同一数值在多处漂移。

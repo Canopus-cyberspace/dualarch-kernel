@@ -1283,8 +1283,9 @@ pub(super) fn sys_sysinfo<W: UserMemoryWriter>(frame: SyscallFrame, memory: &W) 
 
     let mut raw = [0u8; LINUX_SYSINFO_SIZE];
     put_u64(&mut raw, 0, (current_monotonic_micros() / 1_000_000) as u64);
-    put_u64(&mut raw, 32, SYSINFO_TOTAL_RAM);
-    put_u64(&mut raw, 40, SYSINFO_FREE_RAM);
+    let frames = crate::core::mm::buddy::snapshot();
+    put_u64(&mut raw, 32, (frames.total * PAGE_SIZE) as u64);
+    put_u64(&mut raw, 40, (frames.free * PAGE_SIZE) as u64);
     put_u64(&mut raw, 48, SYSINFO_SHARED_RAM);
     put_u64(&mut raw, 56, SYSINFO_BUFFER_RAM);
     put_u64(&mut raw, 64, SYSINFO_TOTAL_SWAP);

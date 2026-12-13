@@ -127,6 +127,7 @@ const VFS_BUILTIN_PROC_CPUINFO_INODE: u32 = 0x7000_000c;
 // VFS_BUILTIN_PROC_UPTIME_INODE 是VFS依赖的固定常量，集中定义可以避免同一数值在多处漂移。
 const VFS_BUILTIN_PROC_UPTIME_INODE: u32 = 0x7000_000d;
 const VFS_BUILTIN_PROC_DUALARCH_INODE: u32 = 0x7000_00a0;
+const VFS_BUILTIN_PROC_BUDDYINFO_INODE: u32 = 0x7000_00a1;
 // VFS_BUILTIN_PROC_SELF_DIR_INODE 是VFS依赖的固定常量，集中定义可以避免同一数值在多处漂移。
 const VFS_BUILTIN_PROC_SELF_DIR_INODE: u32 = 0x7000_000e;
 // VFS_BUILTIN_PROC_SELF_STATUS_INODE 是VFS依赖的固定常量，集中定义可以避免同一数值在多处漂移。
@@ -423,10 +424,6 @@ pub const SIOCGIFTXQLEN_REQUEST: usize = 0x8942;
 pub const SIOCOUTQNSD_REQUEST: usize = 0x894b;
 // SIOCGIFMAP_REQUEST 是VFS依赖的固定常量，集中定义可以避免同一数值在多处漂移。
 pub const SIOCGIFMAP_REQUEST: usize = 0x8970;
-// PROC_MEMINFO_BYTES 固定长度或数量边界，相关检查统一引用这个约束。
-const PROC_MEMINFO_BYTES: &[u8] =
-    b"MemTotal:          65536 kB\nMemFree:           32768 kB\nMemAvailable:      32768 kB\nBuffers:               0 kB\nCached:             8192 kB\n";
-
 // PROC_CPUINFO_BYTES 是VFS依赖的固定常量，集中定义可以避免同一数值在多处漂移。
 #[cfg(target_arch = "riscv64")]
 const PROC_CPUINFO_BYTES: &[u8] =

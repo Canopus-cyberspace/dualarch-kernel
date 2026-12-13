@@ -408,13 +408,15 @@ unsafe fn map_active_user_page_with_bytes(
         return Err(UserMapError::AlreadyMapped);
     }
 
-    let frames = active_user_frames_mut()?;
-    let data_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
+    let frames = &mut BootFrameAllocator::Managed;
+    let mut pending = Reservation::default();
+    let data_frame = pending.front(frames, 1).map_err(frame_alloc_error_to_map)?;
     copy_page_bytes(data_frame, bytes);
     let region = UserMemoryRegion::new(start, start + PAGE_SIZE, flags)
         .map_err(user_memory_blocker_to_map)?;
     map_user_page_allocating(frames, root_frame, region, data_frame)
         .map_err(user_mmu_blocker_to_map)?;
+    pending.commit();
     sfence_vma();
     Ok(())
 }
@@ -450,8 +452,8 @@ unsafe fn resolve_active_cow_user_page(
         return Ok(());
     }
 
-    let frames = active_user_frames_mut()?;
-    let new_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
+    let frames = &mut BootFrameAllocator::Managed;
+    let new_frame = frames.allocate().map_err(frame_alloc_error_to_map)?;
     copy_frame_bytes(new_frame, old_frame.start());
     entry.write_volatile(leaf_pte(new_frame.start(), writable_flags));
     sfence_vma();
@@ -517,7 +519,7 @@ unsafe fn map_active_zeroed_user_pages_with_flags(
     }
     let root_start = (satp & SATP_PPN_MASK) << 12;
     let root_frame = PhysFrame::new(root_start).map_err(|_| UserMapError::NotReady)?;
-    let frames = active_user_frames_mut()?;
+    let frames = &mut BootFrameAllocator::Managed;
 
     let mut page = start;
     while page < end {
@@ -527,9 +529,12 @@ unsafe fn map_active_zeroed_user_pages_with_flags(
         page += PAGE_SIZE;
     }
 
-    page = start;
-    map_zeroed_user_page_range_allocating(frames, root_frame, page, end, flags)?;
-
+    // The preflight proved the whole range was absent. Roll back any
+    // newly installed leaves if allocating the remainder fails.
+    if let Err(error) = map_zeroed_user_page_range_allocating(frames, root_frame, start, end, flags) {
+        unmap_active_user_pages(start, byte_len)?;
+        return Err(error);
+    }
     sfence_vma();
     Ok(())
 }
@@ -556,31 +561,37 @@ unsafe fn replace_active_zeroed_user_pages_with_flags(
     }
     let root_start = (satp & SATP_PPN_MASK) << 12;
     let root_frame = PhysFrame::new(root_start).map_err(|_| UserMapError::NotReady)?;
-    let frames = active_user_frames_mut()?;
-    let mut page = start;
-    while page < end {
-        match active_user_leaf_entry(root_frame, page)? {
-            Some(entry) => {
-                let old = entry.read_volatile();
-                release_user_leaf_mapping(old);
-                let data_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
-                zero_frame(data_frame);
-                entry.write_volatile(leaf_pte(data_frame.start(), user_pte_flags(flags)));
+    let frames = &mut BootFrameAllocator::Managed;
+    let mut pending = Reservation::default();
+    let result = (|| {
+        let mut page = start;
+        while page < end {
+            let data = pending.front(frames, (end - page) / PAGE_SIZE)
+                .map_err(frame_alloc_error_to_map)?;
+            zero_frame(data);
+            match active_user_leaf_entry(root_frame, page)? {
+                Some(entry) => {
+                    // Acquire the replacement before giving up ownership of
+                    // the old frame. A failed allocation must not leave a
+                    // live PTE pointing at a free page.
+                    let old = entry.read_volatile();
+                    entry.write_volatile(leaf_pte(data.start(), user_pte_flags(flags)));
+                    release_user_leaf_mapping(old);
+                }
+                None => {
+                    let region = UserMemoryRegion::new(page, page + PAGE_SIZE, flags)
+                        .map_err(|_| UserMapError::InvalidRange)?;
+                    map_user_page_allocating(frames, root_frame, region, data)
+                        .map_err(user_mmu_blocker_to_map)?;
+                }
             }
-            None => {
-                let data_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
-                zero_frame(data_frame);
-                let region = UserMemoryRegion::new(page, page + PAGE_SIZE, flags)
-                    .map_err(user_memory_blocker_to_map)?;
-                map_user_page_allocating(frames, root_frame, region, data_frame)
-                    .map_err(user_mmu_blocker_to_map)?;
-            }
+            pending.commit();
+            page += PAGE_SIZE;
         }
-        page += PAGE_SIZE;
-    }
-
+        Ok(())
+    })();
     sfence_vma();
-    Ok(())
+    result
 }
 
 // 计算或更新 protect active user pages with flags，保持页对齐、权限位和地址边界一致。
@@ -733,16 +744,6 @@ unsafe fn active_user_leaf_entry(
     }
 }
 
-// active_user_frames_mut 是 RISC-V 页表管理 的辅助函数，负责 active user frames mut 相关的状态更新或结果计算。
-unsafe fn active_user_frames_mut() -> Result<&'static mut BootFrameAllocator, UserMapError> {
-    let frames_ptr = ACTIVE_USER_FRAME_ALLOCATOR.load(Ordering::Acquire) as *mut BootFrameAllocator;
-    if frames_ptr.is_null() {
-        Err(UserMapError::NotReady)
-    } else {
-        Ok(&mut *frames_ptr)
-    }
-}
-
 // 将 zeroed user page range allocating 映射为调用方需要的错误码或状态。
 unsafe fn map_zeroed_user_page_range_allocating(
     frames: &mut BootFrameAllocator,
@@ -756,6 +757,7 @@ unsafe fn map_zeroed_user_page_range_allocating(
     let mut cached_root_index = usize::MAX;
     let mut cached_level1_index = usize::MAX;
     let mut cached_l0 = core::ptr::null_mut::<usize>();
+    let mut pending = Reservation::default();
     let mut page = start;
     while page < end {
         let page_root_index = root_index(page);
@@ -777,9 +779,11 @@ unsafe fn map_zeroed_user_page_range_allocating(
             return Err(UserMapError::AlreadyMapped);
         }
 
-        let data_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
+        let data_frame = pending.front(frames, (end - page) / PAGE_SIZE)
+            .map_err(frame_alloc_error_to_map)?;
         zero_frame(data_frame);
         entry.write(leaf_pte(data_frame.start(), pte_flags));
+        pending.commit();
         page += PAGE_SIZE;
     }
 
@@ -801,16 +805,14 @@ pub fn active_user_root() -> Result<PageTableRoot, UserMapError> {
 // clone_active_user_root 是 RISC-V 页表管理 的辅助函数，负责 clone active user root 相关的状态更新或结果计算。
 pub fn clone_active_user_root() -> Result<PageTableRoot, UserMapError> {
     let source_root = active_user_root()?;
-    let frames_ptr = ACTIVE_USER_FRAME_ALLOCATOR.load(Ordering::Acquire) as *mut BootFrameAllocator;
-    if frames_ptr.is_null() {
-        return Err(UserMapError::NotReady);
-    }
-
-    let frames = unsafe { &mut *frames_ptr };
-    let cloned_root = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
+    let frames = &mut BootFrameAllocator::Managed;
+    let cloned_root = frames.allocate().map_err(frame_alloc_error_to_map)?;
     unsafe {
         zero_frame(cloned_root);
-        map_kernel_globals(frames, cloned_root).map_err(user_mmu_blocker_to_map)?;
+        if let Err(error) = map_kernel_globals(frames, cloned_root) {
+            release_user_root_cow_refs(PageTableRoot::new(cloned_root));
+            return Err(user_mmu_blocker_to_map(error));
+        }
         if let Err(error) = clone_user_table(
             frames,
             source_root.frame().start() as *mut usize,

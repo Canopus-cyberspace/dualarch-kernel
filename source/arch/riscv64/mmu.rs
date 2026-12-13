@@ -4,12 +4,12 @@
 //! 并为系统调用的用户读入/写回翻译用户指针。
 
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arch::contract::{
     BoundaryMode, HardwareReadiness, KernelMmuBlocker, KernelMmuRequest, KernelMmuState,
     ReadinessReason, UserMmuBlocker, UserMmuState,
 };
+use crate::core::mm::buddy::{recycle_user_frame, recycle_user_frame_start, Reservation};
 use crate::core::mm::cow_refs::CowFrameRefs;
 use crate::core::mm::{
     BootFrameAllocator, FrameAllocError, MappingFlags, PageTableRoot, PhysFrame,
@@ -45,7 +45,7 @@ const BLOCK_MMIO_BASE: usize = 0x1000_1000;
 // KERNEL_IDENTITY_BASE 表示地址或页布局参数，底层地址计算必须和它保持一致。
 const KERNEL_IDENTITY_BASE: usize = 0x8000_0000;
 // KERNEL_IDENTITY_END 是RISC-V 页表管理依赖的固定常量，集中定义可以避免同一数值在多处漂移。
-const KERNEL_IDENTITY_END: usize = KERNEL_IDENTITY_BASE + IDENTITY_GIB;
+pub(super) const KERNEL_IDENTITY_END: usize = KERNEL_IDENTITY_BASE + IDENTITY_GIB;
 // USER_TOP 是RISC-V 页表管理依赖的固定常量，集中定义可以避免同一数值在多处漂移。
 const USER_TOP: usize = 1usize << 38;
 
@@ -69,14 +69,6 @@ const PTE_D: usize = 1 << 7;
 const PTE_COW: usize = 1 << 8;
 // COW_FRAME_REFCOUNT_SLOTS 固定长度或数量边界，相关检查统一引用这个约束。
 const COW_FRAME_REFCOUNT_SLOTS: usize = 8192;
-// RECYCLED_USER_FRAME_SLOTS 是RISC-V 页表管理依赖的固定常量，集中定义可以避免同一数值在多处漂移。
-const RECYCLED_USER_FRAME_SLOTS: usize = 8192;
-
-macro_rules! recycled_user_frame_slots {
-    () => {
-        [const { AtomicUsize::new(0) }; RECYCLED_USER_FRAME_SLOTS]
-    };
-}
 
 // RootPageTable 是 RISC-V 页表管理 的状态载体，字段组合表达需要一起维护的不变量。
 #[repr(align(4096))]
@@ -89,12 +81,7 @@ static mut KERNEL_ROOT_TABLE: RootPageTable = RootPageTable {
     entries: [0; SV39_ROOT_ENTRIES],
 };
 
-// ACTIVE_USER_FRAME_ALLOCATOR 保存跨调用共享的状态，访问时必须保持初始化顺序和并发语义清晰。
-static ACTIVE_USER_FRAME_ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 static COW_FRAME_REFS: CowFrameRefs<COW_FRAME_REFCOUNT_SLOTS> = CowFrameRefs::new();
-// RECYCLED_USER_FRAMES 保存跨调用共享的状态，访问时必须保持初始化顺序和并发语义清晰。
-static RECYCLED_USER_FRAMES: [AtomicUsize; RECYCLED_USER_FRAME_SLOTS] =
-    recycled_user_frame_slots!();
 
 // 引入 hardware 子模块，将hardware 相关逻辑从当前入口拆开。
 mod hardware;
@@ -338,7 +325,6 @@ fn materialize_user_root(
     };
 
     if apply {
-        install_active_user_allocator(frames);
         apply_user_root(root);
         UserMmuState::Applied(address_space)
     } else {
@@ -346,17 +332,9 @@ fn materialize_user_root(
     }
 }
 
-// install_active_user_allocator 是 RISC-V 页表管理 的辅助函数，负责 install active user allocator 相关的状态更新或结果计算。
-fn install_active_user_allocator(frames: &mut BootFrameAllocator) {
-    ACTIVE_USER_FRAME_ALLOCATOR.store(
-        frames as *mut BootFrameAllocator as usize,
-        Ordering::Release,
-    );
-}
-
 // 为 frame 预留资源，容量不足时不修改已有状态。
 fn alloc_frame(frames: &mut BootFrameAllocator) -> Result<PhysFrame, UserMmuBlocker> {
-    alloc_user_frame(frames).map_err(UserMmuBlocker::FrameAllocator)
+    frames.allocate().map_err(UserMmuBlocker::FrameAllocator)
 }
 
 // materialize_load_segments 是 RISC-V 页表管理 的辅助函数，负责 materialize load segments 相关的状态更新或结果计算。
@@ -396,9 +374,11 @@ unsafe fn materialize_segment_pages(
     source: &[u8],
     segment: UserLoadSegment,
 ) -> Result<(), UserMmuBlocker> {
+    let mut reservation = Reservation::default();
     let mut page_start = segment.region().start();
     while page_start < segment.region().end() {
-        let data_frame = alloc_frame(frames)?;
+        let pages = (segment.region().end() - page_start) / PAGE_SIZE;
+        let data_frame = reservation.front(frames, pages).map_err(UserMmuBlocker::FrameAllocator)?;
         zero_frame(data_frame);
         if let Some(copy) = segment
             .page_copy(page_start)
@@ -426,6 +406,7 @@ unsafe fn materialize_segment_pages(
             UserMemoryRegion::new(page_start, page_start + PAGE_SIZE, segment.permissions())
                 .map_err(UserMmuBlocker::Permissions)?;
         map_user_page_allocating(frames, root_frame, page_region, data_frame)?;
+        reservation.commit();
         page_start += PAGE_SIZE;
     }
 
@@ -443,6 +424,7 @@ unsafe fn materialize_stack_pages(
     // materialized eagerly. Remaining stack pages are demand-zeroed on fault.
     let stack = load.stack_region();
     let stack_init = load.stack_init_pages();
+    let mut reservation = Reservation::default();
     let mut index = 0usize;
     while index < stack_init.len() {
         let init = match stack_init.get(index) {
@@ -453,10 +435,12 @@ unsafe fn materialize_stack_pages(
                 ));
             }
         };
-        let data_frame = alloc_frame(frames)?;
+        let data_frame = reservation.front(frames, stack_init.len() - index)
+            .map_err(UserMmuBlocker::FrameAllocator)?;
         zero_frame(data_frame);
         copy_page_bytes(data_frame, init.bytes_ref());
         map_user_page_allocating(frames, root_frame, init.region(), data_frame)?;
+        reservation.commit();
         index += 1;
     }
 
@@ -743,52 +727,6 @@ fn release_user_leaf_mapping(pte: usize) {
 fn cow_release_frame(frame_start: usize) {
     if COW_FRAME_REFS.release(frame_start) {
         recycle_user_frame_start(frame_start);
-    }
-}
-
-// 为 user frame 预留资源，容量不足时不修改已有状态。
-fn alloc_user_frame(frames: &mut BootFrameAllocator) -> Result<PhysFrame, FrameAllocError> {
-    match take_recycled_user_frame() {
-        Some(frame) => Ok(frame),
-        None => frames.allocate(),
-    }
-}
-
-// 从当前状态中取出 recycled user frame，并恢复缓冲区或队列的不变量。
-fn take_recycled_user_frame() -> Option<PhysFrame> {
-    let mut index = 0usize;
-    while index < RECYCLED_USER_FRAME_SLOTS {
-        let start = RECYCLED_USER_FRAMES[index].swap(0, Ordering::AcqRel);
-        if start != 0 {
-            if let Ok(frame) = PhysFrame::new(start) {
-                return Some(frame);
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
-// recycle_user_frame 是 RISC-V 页表管理 的辅助函数，负责 recycle user frame 相关的状态更新或结果计算。
-fn recycle_user_frame(frame: PhysFrame) {
-    recycle_user_frame_start(frame.start());
-}
-
-// recycle_user_frame_start 是 RISC-V 页表管理 的辅助函数，负责 recycle user frame start 相关的状态更新或结果计算。
-fn recycle_user_frame_start(frame_start: usize) {
-    if frame_start == 0 {
-        return;
-    }
-
-    let mut index = 0usize;
-    while index < RECYCLED_USER_FRAME_SLOTS {
-        if RECYCLED_USER_FRAMES[index]
-            .compare_exchange(0, frame_start, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return;
-        }
-        index += 1;
     }
 }
 

@@ -374,13 +374,15 @@ unsafe fn map_active_user_page_with_bytes(
         return Err(UserMapError::AlreadyMapped);
     }
 
-    let frames = active_user_frames_mut()?;
-    let data_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
+    let frames = &mut BootFrameAllocator::Managed;
+    let mut pending = Reservation::default();
+    let data_frame = pending.front(frames, 1).map_err(frame_alloc_error_to_map)?;
     copy_page_bytes(data_frame, bytes);
     let region = UserMemoryRegion::new(start, start + PAGE_SIZE, flags)
         .map_err(|_| UserMapError::InvalidRange)?;
     map_user_page_allocating(frames, root.frame(), region, data_frame)
         .map_err(user_mmu_blocker_to_map)?;
+    pending.commit();
     flush_tlb_after_user_mapping();
     Ok(())
 }
@@ -410,8 +412,8 @@ unsafe fn resolve_active_cow_user_page(
         return Ok(());
     }
 
-    let frames = active_user_frames_mut()?;
-    let new_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
+    let frames = &mut BootFrameAllocator::Managed;
+    let new_frame = frames.allocate().map_err(frame_alloc_error_to_map)?;
     copy_frame_bytes(new_frame, old_frame.start());
     entry.write_volatile(leaf_pte(new_frame.start(), writable_flags));
     flush_tlb_after_user_mapping();
@@ -456,7 +458,7 @@ unsafe fn map_active_zeroed_user_pages_with_flags(
 ) -> Result<(), UserMapError> {
     let end = validate_user_map_range(start, byte_len, flags)?;
     let root = active_user_root()?;
-    let frames = active_user_frames_mut()?;
+    let frames = &mut BootFrameAllocator::Managed;
 
     let mut page = start;
     while page < end {
@@ -466,14 +468,26 @@ unsafe fn map_active_zeroed_user_pages_with_flags(
         page += PAGE_SIZE;
     }
 
+    let mut pending = Reservation::default();
     page = start;
     while page < end {
-        let data_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
-        zero_frame(data_frame);
-        let region = UserMemoryRegion::new(page, page + PAGE_SIZE, flags)
-            .map_err(|_| UserMapError::InvalidRange)?;
-        map_user_page_allocating(frames, root.frame(), region, data_frame)
-            .map_err(user_mmu_blocker_to_map)?;
+        let result = (|| {
+            let region = UserMemoryRegion::new(page, page + PAGE_SIZE, flags)
+                .map_err(|_| UserMapError::InvalidRange)?;
+            let frame = pending.front(frames, (end - page) / PAGE_SIZE)
+                .map_err(frame_alloc_error_to_map)?;
+            zero_frame(frame);
+            map_user_page_allocating(frames, root.frame(), region, frame)
+                .map_err(user_mmu_blocker_to_map)?;
+            pending.commit();
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if page > start {
+                unmap_active_user_pages(start, page - start)?;
+            }
+            return Err(error);
+        }
         page += PAGE_SIZE;
     }
     flush_tlb_after_user_mapping();
@@ -488,27 +502,38 @@ unsafe fn replace_active_zeroed_user_pages_with_flags(
 ) -> Result<(), UserMapError> {
     let end = validate_user_map_range(start, byte_len, flags)?;
     let root = active_user_root()?;
-    let frames = active_user_frames_mut()?;
-    let mut page = start;
-    while page < end {
-        let data_frame = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
-        zero_frame(data_frame);
-        match active_user_leaf_entry(root.frame(), page)? {
-            Some(entry) => {
-                release_user_leaf_mapping(entry.read_volatile());
-                entry.write_volatile(leaf_pte(data_frame.start(), user_pte_flags(flags)))
+    let frames = &mut BootFrameAllocator::Managed;
+    let root_frame = root.frame();
+    let mut pending = Reservation::default();
+    let result = (|| {
+        let mut page = start;
+        while page < end {
+            let data = pending.front(frames, (end - page) / PAGE_SIZE)
+                .map_err(frame_alloc_error_to_map)?;
+            zero_frame(data);
+            match active_user_leaf_entry(root_frame, page)? {
+                Some(entry) => {
+                    // Acquire the replacement before giving up ownership of
+                    // the old frame. A failed allocation must not leave a
+                    // live PTE pointing at a free page.
+                    let old = entry.read_volatile();
+                    entry.write_volatile(leaf_pte(data.start(), user_pte_flags(flags)));
+                    release_user_leaf_mapping(old);
+                }
+                None => {
+                    let region = UserMemoryRegion::new(page, page + PAGE_SIZE, flags)
+                        .map_err(|_| UserMapError::InvalidRange)?;
+                    map_user_page_allocating(frames, root_frame, region, data)
+                        .map_err(user_mmu_blocker_to_map)?;
+                }
             }
-            None => {
-                let region = UserMemoryRegion::new(page, page + PAGE_SIZE, flags)
-                    .map_err(|_| UserMapError::InvalidRange)?;
-                map_user_page_allocating(frames, root.frame(), region, data_frame)
-                    .map_err(user_mmu_blocker_to_map)?;
-            }
+            pending.commit();
+            page += PAGE_SIZE;
         }
-        page += PAGE_SIZE;
-    }
+        Ok(())
+    })();
     flush_tlb_after_user_mapping();
-    Ok(())
+    result
 }
 
 // 计算或更新 protect active user pages with flags，保持页对齐、权限位和地址边界一致。
@@ -634,16 +659,6 @@ unsafe fn active_user_leaf_entry(
     }
 }
 
-// active_user_frames_mut 是 LoongArch64 页表管理 的辅助函数，负责 active user frames mut 相关的状态更新或结果计算。
-unsafe fn active_user_frames_mut() -> Result<&'static mut BootFrameAllocator, UserMapError> {
-    let frames = ACTIVE_USER_FRAME_ALLOCATOR.load(Ordering::Acquire) as *mut BootFrameAllocator;
-    if frames.is_null() {
-        Err(UserMapError::NotReady)
-    } else {
-        Ok(&mut *frames)
-    }
-}
-
 // active_user_root 是 LoongArch64 页表管理 的辅助函数，负责 active user root 相关的状态更新或结果计算。
 pub fn active_user_root() -> Result<PageTableRoot, UserMapError> {
     let root = active_user_root_start_for_map()?;
@@ -662,8 +677,8 @@ pub fn switch_to_user_root(root: PageTableRoot) {
 // clone_active_user_root 是 LoongArch64 页表管理 的辅助函数，负责 clone active user root 相关的状态更新或结果计算。
 pub fn clone_active_user_root() -> Result<PageTableRoot, UserMapError> {
     let source_root = active_user_root()?;
-    let frames = unsafe { active_user_frames_mut()? };
-    let cloned_root = alloc_user_frame(frames).map_err(frame_alloc_error_to_map)?;
+    let frames = &mut BootFrameAllocator::Managed;
+    let cloned_root = frames.allocate().map_err(frame_alloc_error_to_map)?;
     unsafe {
         zero_frame(cloned_root);
         if let Err(error) = clone_user_table(

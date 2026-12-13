@@ -23,6 +23,8 @@ pub(super) fn write_proc_generated(
 ) -> usize {
     match node {
         BuiltinNode::ProcDualarch => write_dualarch_stats(out),
+        BuiltinNode::ProcMeminfo => write_meminfo(out),
+        BuiltinNode::ProcBuddyinfo => write_buddyinfo(out),
         BuiltinNode::ProcUptime => write_proc_uptime(out),
         BuiltinNode::ProcStat => write_proc_kernel_stat(out),
         BuiltinNode::ProcLoadavg => write_proc_loadavg(out),
@@ -459,8 +461,15 @@ pub(super) fn proc_root_dir_entry(offset: u64) -> Result<Option<VfsDirEntry>, Vf
             VfsDirEntryKind::RegularFile,
         )
         .map(Some),
-        _ if offset >= 12 => {
-            let ordinal = offset - 12;
+        12 => VfsDirEntry::new(
+            VFS_BUILTIN_PROC_BUDDYINFO_INODE,
+            13,
+            b"buddyinfo",
+            VfsDirEntryKind::RegularFile,
+        )
+        .map(Some),
+        _ if offset >= 13 => {
+            let ordinal = offset - 13;
             if ordinal > usize::MAX as u64 {
                 return Ok(None);
             }
@@ -983,6 +992,7 @@ pub fn builtin_path_for_open_file(file: OpenFileDescription) -> Option<&'static 
         BuiltinNode::ProcCpuinfo => Some(b"/proc/cpuinfo"),
         BuiltinNode::ProcUptime => Some(b"/proc/uptime"),
         BuiltinNode::ProcDualarch => Some(b"/proc/dualarch"),
+        BuiltinNode::ProcBuddyinfo => Some(b"/proc/buddyinfo"),
         BuiltinNode::ProcStat => Some(b"/proc/stat"),
         BuiltinNode::ProcLoadavg => Some(b"/proc/loadavg"),
         BuiltinNode::ProcVersion => Some(b"/proc/version"),
@@ -1587,6 +1597,42 @@ mod tests {
     }
 }
 
+fn padded_number(out: &mut [u8], cursor: &mut usize, value: usize) {
+    let mut digits = [0; 20];
+    let len = write_usize_bytes(value, &mut digits);
+    append_bytes(out, cursor, &[b' '; 21][..21 - len]);
+    append_bytes(out, cursor, &digits[..len]);
+}
+
+fn write_buddyinfo(out: &mut [u8]) -> usize {
+    let mut cursor = 0;
+    append_bytes(out, &mut cursor, b"Node 0, zone   Normal");
+    for blocks in crate::core::mm::buddy::snapshot().blocks {
+        padded_number(out, &mut cursor, blocks);
+    }
+    append_bytes(out, &mut cursor, b"\n");
+    cursor
+}
+
+fn write_meminfo(out: &mut [u8]) -> usize {
+    let stats = crate::core::mm::buddy::snapshot();
+    let mut cursor = 0;
+    let mut field = |key: &[u8], pages: usize| {
+        append_bytes(out, &mut cursor, key);
+        padded_number(out, &mut cursor, pages * (crate::core::mm::PAGE_SIZE / 1024));
+        append_bytes(out, &mut cursor, b" kB\n");
+    };
+    field(b"MemTotal:", stats.total);
+    field(b"MemFree:", stats.free);
+    // No swap or reclaimable page cache in the managed arena.
+    field(b"MemAvailable:", stats.free);
+    field(b"Buffers:", 0);
+    field(b"Cached:", 0);
+    field(b"SwapTotal:", 0);
+    field(b"SwapFree:", 0);
+    cursor
+}
+
 // Keep every field at a stable offset even if its value gains a digit
 // between two short reads. Values are sampled independently.
 fn write_dualarch_stats(out: &mut [u8]) -> usize {
@@ -1595,11 +1641,8 @@ fn write_dualarch_stats(out: &mut [u8]) -> usize {
 
     let mut cursor = 0;
     let mut field = |key: &[u8], value: usize| {
-        let mut digits = [0; 20];
-        let len = write_usize_bytes(value, &mut digits);
         append_bytes(out, &mut cursor, key);
-        append_bytes(out, &mut cursor, &[b' '; 21][..21 - len]);
-        append_bytes(out, &mut cursor, &digits[..len]);
+        padded_number(out, &mut cursor, value);
         append_bytes(out, &mut cursor, b"\n");
     };
     let calls = &metrics::SYSCALLS;
@@ -1618,6 +1661,16 @@ fn write_dualarch_stats(out: &mut [u8]) -> usize {
     field(b"log_dropped_messages", LOG.dropped.load(Relaxed));
     field(b"log_overwritten_bytes", LOG.overwritten.load(Relaxed));
     field(b"timer_interrupts", time::timer_runtime_snapshot().interrupts());
+    let frames = crate::core::mm::buddy::snapshot();
+    field(b"frames_total", frames.total);
+    field(b"frames_free", frames.free);
+    field(b"frames_largest_run", frames.largest);
+    field(b"frames_released", frames.released);
+    field(b"buddy_splits", frames.splits);
+    field(b"buddy_merges", frames.merges);
+    field(b"buddy_batches", frames.batches);
+    field(b"buddy_invalid_frees", frames.rejected);
+    field(b"buddy_failures", frames.failures);
     cursor
 }
 
