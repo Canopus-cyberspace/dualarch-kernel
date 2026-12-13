@@ -258,7 +258,7 @@ impl SyscallFrame {
 }
 
 // SyscallOutcome 列出系统调用兼容层的互斥结果分支，match 时可以显式覆盖每种情况。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum SyscallOutcome {
     Return(isize),
     Exit(ExitState),
@@ -896,60 +896,11 @@ pub enum SyscallBlockReason {
     },
 }
 
-// ExecRequest 是 系统调用兼容层 的状态载体，字段组合表达需要一起维护的不变量。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ExecRequest {
-    dirfd: isize,
-    path: [u8; SYSCALL_PATH_MAX],
-    path_len: usize,
-    args: [[u8; EXEC_ARG_MAX]; EXEC_ARG_COUNT],
-    arg_lens: [usize; EXEC_ARG_COUNT],
-    arg_count: usize,
-    envs: [[u8; EXEC_ARG_MAX]; EXEC_ENV_COUNT],
-    env_lens: [usize; EXEC_ENV_COUNT],
-    env_count: usize,
-}
+mod exec_storage;
+pub use exec_storage::ExecRequest;
 
-// 集中实现 ExecRequest 的方法，确保字段不变量只在类型内部被维护。
-impl ExecRequest {
-    // 返回 dirfd 字段或派生状态，让调用方无需直接访问内部结构。
-    pub const fn dirfd(self) -> isize {
-        self.dirfd
-    }
-
-    // 返回 path 字段或派生状态，让调用方无需直接访问内部结构。
-    pub fn path(&self) -> &[u8] {
-        &self.path[..self.path_len]
-    }
-
-    // 返回 arg count 字段或派生状态，让调用方无需直接访问内部结构。
-    pub const fn arg_count(self) -> usize {
-        self.arg_count
-    }
-
-    // arg 是 系统调用兼容层 的辅助函数，负责 arg 相关的状态更新或结果计算。
-    pub fn arg(&self, index: usize) -> Option<&[u8]> {
-        if index < self.arg_count {
-            Some(&self.args[index][..self.arg_lens[index]])
-        } else {
-            None
-        }
-    }
-
-    // 返回 env count 字段或派生状态，让调用方无需直接访问内部结构。
-    pub const fn env_count(self) -> usize {
-        self.env_count
-    }
-
-    // env 是 系统调用兼容层 的辅助函数，负责 env 相关的状态更新或结果计算。
-    pub fn env(&self, index: usize) -> Option<&[u8]> {
-        if index < self.env_count {
-            Some(&self.envs[index][..self.env_lens[index]])
-        } else {
-            None
-        }
-    }
-}
+// A normal syscall must never reserve argv/envp-sized temporaries.
+const _: () = assert!(core::mem::size_of::<SyscallOutcome>() <= 256);
 
 // SyscallError 汇总本路径的失败原因，便于统一转换为 errno 或阻塞状态。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

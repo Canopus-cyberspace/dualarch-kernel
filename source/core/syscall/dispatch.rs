@@ -506,7 +506,7 @@ pub fn dispatch_with_runtime<
         _ => SyscallOutcome::Return(SyscallError::Unsupported.errno()),
     };
     let outcome = activate_temporary_signal_mask(outcome, process);
-    record_syscall_outcome(trace, outcome);
+    record_syscall_outcome(trace, &outcome);
     outcome
 }
 
@@ -942,6 +942,6 @@ pub fn dispatch_single_with_runtime<
         _ => SyscallOutcome::Return(SyscallError::Unsupported.errno()),
     };
     let outcome = activate_temporary_signal_mask(outcome, &mut SingleSignalState);
-    record_syscall_outcome(trace, outcome);
+    record_syscall_outcome(trace, &outcome);
     outcome
 }

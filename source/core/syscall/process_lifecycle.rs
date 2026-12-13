@@ -805,17 +805,11 @@ fn exec_request_outcome<R: UserMemoryReader>(
         return SyscallOutcome::Return(SyscallError::Fault.errno());
     }
 
-    let mut request = ExecRequest {
-        dirfd,
-        path: [0; SYSCALL_PATH_MAX],
-        path_len: 0,
-        args: [[0; EXEC_ARG_MAX]; EXEC_ARG_COUNT],
-        arg_lens: [0; EXEC_ARG_COUNT],
-        arg_count: 0,
-        envs: [[0; EXEC_ARG_MAX]; EXEC_ENV_COUNT],
-        env_lens: [0; EXEC_ENV_COUNT],
-        env_count: 0,
+    let Some(mut lease) = ExecRequest::acquire() else {
+        return SyscallOutcome::Return(SyscallError::Busy.errno());
     };
+    let request = lease.snapshot_mut();
+    request.dirfd = dirfd;
     request.path_len = match copy_user_c_string(memory, path_ptr, &mut request.path) {
         Ok(len) => len,
         Err(error) => return SyscallOutcome::Return(error.errno()),
@@ -855,7 +849,7 @@ fn exec_request_outcome<R: UserMemoryReader>(
         request.arg_count = 1;
     }
 
-    SyscallOutcome::Exec(request)
+    SyscallOutcome::Exec(lease)
 }
 
 // 在用户空间和内核缓冲之间复制 exec string vector，所有访问都经过地址边界校验。
