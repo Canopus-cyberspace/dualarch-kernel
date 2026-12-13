@@ -7,14 +7,20 @@ build = "build.rs"
 
 [lib]
 path = "lib.rs"
+# The freestanding image defines its own panic handler. Host tests use libtest.
+doctest = false
 
 # 每个 bin 对应一个目标架构内核入口，Cargo 会分别生成 ELF。
 [[bin]]
+test = false
+bench = false
 name = "source-riscv64-kernel"
 path = "bin/riscv64_kernel.rs"
 
 # 每个 bin 对应一个目标架构内核入口，Cargo 会分别生成 ELF。
 [[bin]]
+test = false
+bench = false
 name = "source-loongarch64-kernel"
 path = "bin/loongarch64_kernel.rs"
 

@@ -1,0 +1,4 @@
+[env]
+# Host VFS tests construct fixed-size pools on their worker stacks.
+# Respect an explicit setting from the parent shell or CI job.
+RUST_MIN_STACK = { value = "33554432", force = false }
