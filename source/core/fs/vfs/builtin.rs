@@ -7,6 +7,7 @@ pub(super) enum BuiltinNode {
     ProcMounts,
     ProcMeminfo,
     ProcCpuinfo,
+    ProcDualarch,
     ProcUptime,
     ProcStat,
     ProcLoadavg,
@@ -132,6 +133,7 @@ impl BuiltinNode {
             b"/proc/mounts" => Some(Self::ProcMounts),
             b"/proc/meminfo" => Some(Self::ProcMeminfo),
             b"/proc/cpuinfo" => Some(Self::ProcCpuinfo),
+            b"/proc/dualarch" => Some(Self::ProcDualarch),
             b"/proc/uptime" => Some(Self::ProcUptime),
             b"/proc/stat" => Some(Self::ProcStat),
             b"/proc/loadavg" => Some(Self::ProcLoadavg),
@@ -271,6 +273,7 @@ impl BuiltinNode {
             VFS_BUILTIN_PROC_MOUNTS_INODE => Some(Self::ProcMounts),
             VFS_BUILTIN_PROC_MEMINFO_INODE => Some(Self::ProcMeminfo),
             VFS_BUILTIN_PROC_CPUINFO_INODE => Some(Self::ProcCpuinfo),
+            VFS_BUILTIN_PROC_DUALARCH_INODE => Some(Self::ProcDualarch),
             VFS_BUILTIN_PROC_UPTIME_INODE => Some(Self::ProcUptime),
             VFS_BUILTIN_PROC_STAT_INODE => Some(Self::ProcStat),
             VFS_BUILTIN_PROC_LOADAVG_INODE => Some(Self::ProcLoadavg),
@@ -479,6 +482,7 @@ impl BuiltinNode {
             Self::ProcMounts
             | Self::ProcMeminfo
             | Self::ProcCpuinfo
+            | Self::ProcDualarch
             | Self::ProcUptime
             | Self::ProcStat
             | Self::ProcLoadavg
@@ -601,6 +605,7 @@ impl BuiltinNode {
             Self::ProcMounts
             | Self::ProcMeminfo
             | Self::ProcCpuinfo
+            | Self::ProcDualarch
             | Self::ProcUptime
             | Self::ProcStat
             | Self::ProcLoadavg
@@ -689,6 +694,7 @@ impl BuiltinNode {
             Self::ProcMounts => VFS_BUILTIN_PROC_MOUNTS_INODE,
             Self::ProcMeminfo => VFS_BUILTIN_PROC_MEMINFO_INODE,
             Self::ProcCpuinfo => VFS_BUILTIN_PROC_CPUINFO_INODE,
+            Self::ProcDualarch => VFS_BUILTIN_PROC_DUALARCH_INODE,
             Self::ProcUptime => VFS_BUILTIN_PROC_UPTIME_INODE,
             Self::ProcStat => VFS_BUILTIN_PROC_STAT_INODE,
             Self::ProcLoadavg => VFS_BUILTIN_PROC_LOADAVG_INODE,
@@ -847,7 +853,8 @@ impl BuiltinNode {
             Self::ProcSelfMountinfo | Self::ProcPidMountinfo => proc_mountinfo_len(mounts) as u64,
             Self::ProcMeminfo => PROC_MEMINFO_BYTES.len() as u64,
             Self::ProcCpuinfo => PROC_CPUINFO_BYTES.len() as u64,
-            Self::ProcUptime
+            Self::ProcDualarch
+            | Self::ProcUptime
             | Self::ProcStat
             | Self::ProcLoadavg
             | Self::ProcSelfStatus
@@ -1158,7 +1165,8 @@ pub fn builtin_read_at(
         }
         BuiltinNode::ProcMeminfo => Ok(read_builtin_bytes(PROC_MEMINFO_BYTES, offset, out)),
         BuiltinNode::ProcCpuinfo => Ok(read_builtin_bytes(PROC_CPUINFO_BYTES, offset, out)),
-        BuiltinNode::ProcUptime
+        BuiltinNode::ProcDualarch
+        | BuiltinNode::ProcUptime
         | BuiltinNode::ProcStat
         | BuiltinNode::ProcLoadavg
         | BuiltinNode::ProcSelfStatus

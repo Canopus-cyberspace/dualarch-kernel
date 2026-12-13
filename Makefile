@@ -1,5 +1,9 @@
 # 把默认目标固定为 all，避免直接运行 make 时只执行第一条普通规则。
 .DEFAULT_GOAL := all
+
+.PHONY: smoke
+smoke:
+	bash tools/smoke/run.sh
 # recipe 依赖 bash 的 source 和严格错误模式，因此显式指定 shell。
 SHELL := /bin/bash
 

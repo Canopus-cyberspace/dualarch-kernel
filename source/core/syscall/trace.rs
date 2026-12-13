@@ -144,6 +144,7 @@ pub(super) fn record_syscall(frame: SyscallFrame) -> usize {
 
 // record_syscall_outcome 是 系统调用兼容层 的辅助函数，负责 record syscall outcome 相关的状态更新或结果计算。
 pub(super) fn record_syscall_outcome(index: usize, outcome: SyscallOutcome) {
+    crate::core::metrics::SYSCALLS.record(&outcome);
     if !SYSCALL_TRACE_ENABLED {
         return;
     }

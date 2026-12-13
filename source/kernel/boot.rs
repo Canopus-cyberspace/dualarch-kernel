@@ -107,6 +107,7 @@ static INIT_ARG_BYTES: [AtomicUsize; 32] = [
 
 // kernel_start 是 内核编排层 的辅助函数，负责 kernel start 相关的状态更新或结果计算。
 pub fn kernel_start(bsp: BspServices) -> ! {
+    crate::core::klog::LOG.append(b"<6>dualarch: kernel start\n");
     BOOT_STAGE.store(1, Ordering::Relaxed);
     crate::official::user_output::install_user_output_writer(bsp.console_writer());
     let kernel_layout = match crate::kernel::linker::kernel_layout() {
@@ -122,7 +123,14 @@ pub fn kernel_start(bsp: BspServices) -> ! {
     let mmu_request = KernelMmuRequest::new(kernel_layout, kernel_globals, trap.vector());
     let mmu = bsp.activate_kernel_mmu(mmu_request, BoundaryMode::ApplyUnsafe);
     BOOT_STAGE.store(3, Ordering::Relaxed);
+    #[cfg(embedded_rootfs)]
+    crate::core::klog::LOG.append(b"<6>rootfs: embedded ext4\n");
+    #[cfg(not(embedded_rootfs))]
+    crate::core::klog::LOG.append(b"<6>rootfs: platform block device\n");
     let mut memory = MemoryFoundation::from_kernel_mmu(kernel_globals, mmu.root(), boot_memory);
+    #[cfg(embedded_rootfs)]
+    let boot_init_path = BootInitPath::new(b"/init");
+    #[cfg(not(embedded_rootfs))]
     let boot_init_path = bsp.discover_boot_init_path();
 
     match &boot_init_path {

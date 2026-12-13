@@ -418,7 +418,7 @@ pub fn dispatch_with_runtime<
         SYS_CLOCK_ADJTIME => {
             SyscallOutcome::Return(sys_clock_adjtime(frame, memory, process.pid()))
         }
-        SYS_SYSLOG => SyscallOutcome::Return(sys_syslog(frame)),
+        SYS_SYSLOG => SyscallOutcome::Return(sys_syslog(frame, memory, process.pid().value())),
         SYS_GETRANDOM => SyscallOutcome::Return(sys_getrandom(frame, memory)),
         SYS_MEMFD_CREATE => SyscallOutcome::Return(sys_memfd_create(
             frame,
@@ -864,7 +864,7 @@ pub fn dispatch_single_with_runtime<
         SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(frame, memory, single_pid()),
         SYS_ADJTIMEX => SyscallOutcome::Return(sys_adjtimex(frame, memory, single_pid())),
         SYS_CLOCK_ADJTIME => SyscallOutcome::Return(sys_clock_adjtime(frame, memory, single_pid())),
-        SYS_SYSLOG => SyscallOutcome::Return(sys_syslog(frame)),
+        SYS_SYSLOG => SyscallOutcome::Return(sys_syslog(frame, memory, single_pid().value())),
         SYS_GETRANDOM => SyscallOutcome::Return(sys_getrandom(frame, memory)),
         SYS_MEMFD_CREATE => SyscallOutcome::Return(sys_memfd_create(
             frame,

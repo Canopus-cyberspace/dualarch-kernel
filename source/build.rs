@@ -7,6 +7,21 @@ fn main() {
     emit("cargo:rerun-if-changed=build/riscv64.ld");
     emit("cargo:rerun-if-changed=build/loongarch64.ld");
 
+    emit("cargo:rustc-check-cfg=cfg(embedded_rootfs)");
+    emit("cargo:rerun-if-env-changed=DUALARCH_ROOTFS");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
+        if let Some(path) = env::var_os("DUALARCH_ROOTFS") {
+            let path = PathBuf::from(path).canonicalize().expect("invalid DUALARCH_ROOTFS path");
+            let size = path.metadata().unwrap().len();
+            assert!(size >= 2048 && size % 512 == 0, "expected a sector-aligned ext4 image");
+            let path = path.to_str().expect("rootfs path must be UTF-8");
+            assert!(!path.contains(['\r', '\n']));
+            emit(&format!("cargo:rerun-if-changed={path}"));
+            emit(&format!("cargo:rustc-env=EMBEDDED_ROOTFS_PATH={path}"));
+            emit("cargo:rustc-cfg=embedded_rootfs");
+        }
+    }
+
     let target = env::var("TARGET").unwrap_or_default();
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
 

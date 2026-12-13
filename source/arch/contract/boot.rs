@@ -379,7 +379,7 @@ impl BspServices {
 
     // 返回 block provider 字段或派生状态，让调用方无需直接访问内部结构。
     pub const fn block_provider(self) -> BlockProvider {
-        self.block.provider()
+        crate::core::ramdisk::root_provider(self.block.provider())
     }
 
     // discover_boot_memory 是 跨架构契约 的辅助函数，负责 discover boot memory 相关的状态更新或结果计算。

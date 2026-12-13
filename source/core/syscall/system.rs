@@ -1,13 +1,51 @@
 use super::*;
+use crate::core::klog::{Error as LogError, Log, Read, LOG};
 
-// sys_syslog 负责解析系统调用参数、访问内核资源并返回 Linux errno 语义。
-pub(super) fn sys_syslog(frame: SyscallFrame) -> isize {
-    match frame.arg(0) {
-        SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => 0,
-        SYSLOG_ACTION_CLEAR => 0,
-        SYSLOG_ACTION_SIZE_UNREAD => 0,
-        SYSLOG_ACTION_SIZE_BUFFER => 4096,
-        _ => SyscallError::Invalid.errno(),
+pub(super) fn sys_syslog<W: UserMemoryWriter>(frame: SyscallFrame, memory: &W, pid: usize) -> isize {
+    const CAP_SYSLOG: usize = 34;
+    let privileged = credentials_for_process(pid).has_effective_capability(CAP_SYSLOG);
+    log_action(frame, memory, privileged, &LOG)
+}
+
+fn log_action<W: UserMemoryWriter, const N: usize>(
+    frame: SyscallFrame,
+    memory: &W,
+    privileged: bool,
+    log: &Log<N>,
+) -> isize {
+    let action = frame.arg(0);
+    if !privileged && !matches!(action, SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_SIZE_BUFFER) {
+        return SyscallError::OperationNotPermitted.errno();
+    }
+    let mode = match action {
+        SYSLOG_ACTION_SIZE_BUFFER => return N as isize,
+        SYSLOG_ACTION_SIZE_UNREAD => return log.unread() as isize,
+        SYSLOG_ACTION_CLEAR => return log.clear().map_or(SyscallError::WouldBlock.errno(), |_| 0),
+        SYSLOG_ACTION_READ => Read::Consume,
+        SYSLOG_ACTION_READ_ALL => Read::Tail,
+        SYSLOG_ACTION_READ_CLEAR => Read::TailAndClear,
+        _ => return SyscallError::Invalid.errno(),
+    };
+    let len = frame.arg(2) as i32;
+    if len < 0 {
+        return SyscallError::Invalid.errno();
+    }
+    if len == 0 {
+        return 0;
+    }
+    let user = frame.arg(1);
+    if user == 0 {
+        return SyscallError::Fault.errno();
+    }
+    match log.read(mode, len as usize, |offset, bytes| {
+        let address = user.checked_add(offset).ok_or(LogError::Fault)?;
+        address.checked_add(bytes.len() - 1).ok_or(LogError::Fault)?;
+        copy_to_user(memory, address, bytes).map_err(|_| LogError::Fault)
+    }) {
+        Ok(0) if matches!(mode, Read::Consume) => SyscallError::WouldBlock.errno(),
+        Ok(n) => n as isize,
+        Err(LogError::Fault) => SyscallError::Fault.errno(),
+        Err(LogError::Busy) => SyscallError::WouldBlock.errno(),
     }
 }
 
@@ -270,4 +308,53 @@ pub(super) fn sys_getcwd<W: UserMemoryWriter, V: SyscallVfs>(
         return SyscallError::Fault.errno();
     }
     len as isize
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use crate::core::mm::UserCopyError;
+
+    struct Sink;
+    impl UserMemoryWriter for Sink {
+        fn write_user(&self, _: usize, _: &[u8]) -> Result<(), UserCopyError> {
+            Ok(())
+        }
+    }
+
+    fn frame(action: usize, ptr: usize, len: usize) -> SyscallFrame {
+        SyscallFrame::new(SYS_SYSLOG, [action, ptr, len, 0, 0, 0])
+    }
+
+    #[test]
+    fn unprivileged_reads_cannot_consume_or_clear_the_log() {
+        let log = Log::<32>::new();
+        log.append(b"boot");
+        for action in [SYSLOG_ACTION_READ, SYSLOG_ACTION_READ_CLEAR, SYSLOG_ACTION_CLEAR,
+                       SYSLOG_ACTION_SIZE_UNREAD] {
+            assert_eq!(
+                log_action(frame(action, 1, 4), &Sink, false, &log),
+                SyscallError::OperationNotPermitted.errno()
+            );
+        }
+        assert_eq!(log_action(frame(SYSLOG_ACTION_READ_ALL, 1, 8), &Sink, false, &log), 4);
+        assert_eq!(log_action(frame(SYSLOG_ACTION_SIZE_BUFFER, 0, 0), &Sink, false, &log), 32);
+        assert_eq!(log.unread(), 4);
+    }
+
+    #[test]
+    fn bad_user_ranges_do_not_commit_log_cursors() {
+        let log = Log::<32>::new();
+        log.append(b"boot");
+        let read = |ptr, len| log_action(frame(SYSLOG_ACTION_READ, ptr, len), &Sink, true, &log);
+        assert_eq!(read(0, 0), 0);
+        assert_eq!(read(0, 1), SyscallError::Fault.errno());
+        assert_eq!(read(usize::MAX, 4), SyscallError::Fault.errno());
+        assert_eq!(read(1, usize::MAX), SyscallError::Invalid.errno());
+        assert_eq!(log_action(frame(SYSLOG_ACTION_READ_CLEAR, 1, 4), &NoUserMemory, true, &log),
+                   SyscallError::Fault.errno());
+        assert_eq!(log_action(frame(SYSLOG_ACTION_READ_ALL, 1, 4), &Sink, true, &log), 4);
+        assert_eq!(read(1, 4), 4);
+        assert_eq!(read(1, 4), SyscallError::WouldBlock.errno());
+    }
 }

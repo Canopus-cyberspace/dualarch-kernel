@@ -149,6 +149,7 @@ impl BlockCacheStats {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct BlockCacheEntry {
     valid: bool,
+    referenced: bool,
     sector: u64,
     data: BlockSector,
 }
@@ -159,6 +160,7 @@ impl BlockCacheEntry {
     const fn empty() -> Self {
         Self {
             valid: false,
+            referenced: false,
             sector: 0,
             data: [0; BLOCK_SECTOR_SIZE],
         }
@@ -203,29 +205,41 @@ impl BlockCache {
     ) -> Result<BlockCacheRead, BlockIoError> {
         if let Some(slot) = self.lookup(sector) {
             copy_sector(&self.entries[slot].data, out);
-            self.hits += 1;
+            self.entries[slot].referenced = true;
+            self.hits = self.hits.saturating_add(1);
+            super::metrics::CACHE_HITS.increment();
             return Ok(BlockCacheRead::Hit);
         }
 
         let mut data = [0u8; BLOCK_SECTOR_SIZE];
         let request = BlockReadRequest::new(sector);
         let completion = provider.read_sector(request, &mut data);
-        if completion.request() != request {
-            return Err(BlockIoError::RequestOverflow);
-        }
-        if let Some(error) = completion.error() {
+        let error = if completion.request() != request {
+            Some(BlockIoError::RequestOverflow)
+        } else {
+            completion.error()
+        };
+        if let Some(error) = error {
+            super::metrics::BLOCK_ERRORS.increment();
+            super::klog::LOG.append(b"<3>block: sector read failed\n");
             return Err(error);
         }
 
-        let slot = self.next % BLOCK_CACHE_SLOTS;
-        self.next = (self.next + 1) % BLOCK_CACHE_SLOTS;
+        // Select a victim only after a successful I/O. New sectors start
+        // cold, so a one-pass scan cannot give every block a second chance.
+        let slot = self.victim();
+        if self.entries[slot].valid {
+            super::metrics::CACHE_EVICTIONS.increment();
+        }
         self.entries[slot] = BlockCacheEntry {
             valid: true,
+            referenced: false,
             sector,
             data,
         };
         copy_sector(&data, out);
-        self.misses += 1;
+        self.misses = self.misses.saturating_add(1);
+        super::metrics::CACHE_FILLS.increment();
         Ok(BlockCacheRead::Miss)
     }
 
@@ -256,7 +270,19 @@ impl BlockCache {
         Ok(copied)
     }
 
-    // lookup 是 内核核心代码 的辅助函数，负责 lookup 相关的状态更新或结果计算。
+    // CLOCK visits at most one full revolution plus the first slot.
+    fn victim(&mut self) -> usize {
+        loop {
+            let index = self.next;
+            self.next = (index + 1) % BLOCK_CACHE_SLOTS;
+            let entry = &mut self.entries[index];
+            if !entry.referenced {
+                return index;
+            }
+            entry.referenced = false;
+        }
+    }
+
     fn lookup(&self, sector: u64) -> Option<usize> {
         let mut index = 0usize;
         while index < BLOCK_CACHE_SLOTS {
@@ -280,5 +306,57 @@ const fn min_usize(lhs: usize, rhs: usize) -> usize {
         lhs
     } else {
         rhs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(request: BlockReadRequest, data: &mut BlockSector) -> BlockReadCompletion {
+        match request.sector() {
+            1000 => BlockReadCompletion::failed(request, BlockIoError::SectorOutOfRange),
+            1001 => BlockReadCompletion::completed(BlockReadRequest::new(0)),
+            n => {
+                data.fill(n as u8);
+                BlockReadCompletion::completed(request)
+            }
+        }
+    }
+
+    #[test]
+    fn a_reused_sector_survives_streaming_reads() {
+        let mut cache = BlockCache::new();
+        let provider = BlockProvider::new(device);
+        let mut out = [0; BLOCK_SECTOR_SIZE];
+        for sector in 0..64 {
+            cache.read_sector(provider, sector, &mut out).unwrap();
+            assert_eq!(out[0], sector as u8);
+            assert_eq!(cache.read_sector(provider, 0, &mut out), Ok(BlockCacheRead::Hit));
+            assert_eq!(out[0], 0);
+        }
+        assert_eq!(cache.stats().hits(), 64);
+        assert_eq!(cache.stats().misses(), 64);
+    }
+
+    #[test]
+    fn full_revolution_and_failed_fills_preserve_clock_invariants() {
+        let mut cache = BlockCache::new();
+        let provider = BlockProvider::new(device);
+        let mut out = [0; BLOCK_SECTOR_SIZE];
+        for _ in 0..2 {
+            for sector in 0..BLOCK_CACHE_SLOTS {
+                cache.read_sector(provider, sector as u64, &mut out).unwrap();
+            }
+        }
+        let before = cache;
+        for sector in [1000, 1001] {
+            assert!(cache.read_sector(provider, sector, &mut out).is_err());
+            assert_eq!(cache, before);
+        }
+        cache.read_sector(provider, 88, &mut out).unwrap();
+        assert_eq!(cache.lookup(0), None);
+        assert_eq!(cache.lookup(88), Some(0));
+        assert_eq!(cache.next, 1);
     }
 }

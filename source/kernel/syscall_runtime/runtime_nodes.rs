@@ -427,6 +427,9 @@ pub(super) fn proc_fdinfo_read_at(
     offset: u64,
     out: &mut [u8],
 ) -> Option<Result<usize, VfsRuntimeError>> {
+    // Only fdinfo nodes own this read. A regular file also carries a path,
+    // and must fall through to the builtin or filesystem backend.
+    proc_fdinfo_fd_from_inode(file.identity().inode())?;
     let path = file.path()?;
     let result = match proc_fdinfo_description_for_path(path.bytes()) {
         Ok(Some((fd, description))) => {

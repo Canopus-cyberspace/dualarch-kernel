@@ -404,10 +404,28 @@ fn discover_boot_candidate(
         return Ok(chained);
     }
 
-    fallback.ok_or_else(|| {
-        record_boot_init_exec_blocker(8001);
-        BootInitExecBlocker::DiscoveredInitMissing
-    })
+    if let Some(candidate) = fallback {
+        return Ok(candidate);
+    }
+
+    // Direct QEMU boot may not supply a device tree with init=.
+    // Preserve script selection, then accept a native static /init.
+    let init = resolve_boot_child_path(root, b"init")?;
+    if static_cache.is_static_boot_executable(rootfs, init, abi)? {
+        return Ok(BootDiscoveryCandidate {
+            init_path: BootInitPath::new(init.bytes()).map_err(record_boot_init_blocker)?,
+            runtime_root: root,
+            nested_script: false,
+            helper_script: false,
+            batch_helper_script: false,
+            short_single_tool_script: false,
+            single_tool_script: false,
+            group_script: false,
+            command: BootDiscoveryCommandSegment::empty(),
+        });
+    }
+    record_boot_init_exec_blocker(8001);
+    Err(BootInitExecBlocker::DiscoveredInitMissing)
 }
 
 // discover_boot_candidates_in_directory 是 exec 启动路径 的辅助函数，负责 discover boot candidates in directory 相关的状态更新或结果计算。

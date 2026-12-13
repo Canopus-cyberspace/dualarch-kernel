@@ -22,6 +22,7 @@ pub(super) fn write_proc_generated(
     out: &mut [u8],
 ) -> usize {
     match node {
+        BuiltinNode::ProcDualarch => write_dualarch_stats(out),
         BuiltinNode::ProcUptime => write_proc_uptime(out),
         BuiltinNode::ProcStat => write_proc_kernel_stat(out),
         BuiltinNode::ProcLoadavg => write_proc_loadavg(out),
@@ -451,8 +452,15 @@ pub(super) fn proc_root_dir_entry(offset: u64) -> Result<Option<VfsDirEntry>, Vf
             VfsDirEntryKind::Directory,
         )
         .map(Some),
-        _ if offset >= 11 => {
-            let ordinal = offset - 11;
+        11 => VfsDirEntry::new(
+            VFS_BUILTIN_PROC_DUALARCH_INODE,
+            12,
+            b"dualarch",
+            VfsDirEntryKind::RegularFile,
+        )
+        .map(Some),
+        _ if offset >= 12 => {
+            let ordinal = offset - 12;
             if ordinal > usize::MAX as u64 {
                 return Ok(None);
             }
@@ -974,6 +982,7 @@ pub fn builtin_path_for_open_file(file: OpenFileDescription) -> Option<&'static 
         BuiltinNode::ProcMeminfo => Some(b"/proc/meminfo"),
         BuiltinNode::ProcCpuinfo => Some(b"/proc/cpuinfo"),
         BuiltinNode::ProcUptime => Some(b"/proc/uptime"),
+        BuiltinNode::ProcDualarch => Some(b"/proc/dualarch"),
         BuiltinNode::ProcStat => Some(b"/proc/stat"),
         BuiltinNode::ProcLoadavg => Some(b"/proc/loadavg"),
         BuiltinNode::ProcVersion => Some(b"/proc/version"),
@@ -1575,5 +1584,64 @@ mod tests {
             Err(VfsError::InvalidPath)
         );
         message_queue_reset_limits();
+    }
+}
+
+// Keep every field at a stable offset even if its value gains a digit
+// between two short reads. Values are sampled independently.
+fn write_dualarch_stats(out: &mut [u8]) -> usize {
+    use crate::core::{klog::LOG, metrics, time};
+    use core::sync::atomic::Ordering::Relaxed;
+
+    let mut cursor = 0;
+    let mut field = |key: &[u8], value: usize| {
+        let mut digits = [0; 20];
+        let len = write_usize_bytes(value, &mut digits);
+        append_bytes(out, &mut cursor, key);
+        append_bytes(out, &mut cursor, &[b' '; 21][..21 - len]);
+        append_bytes(out, &mut cursor, &digits[..len]);
+        append_bytes(out, &mut cursor, b"\n");
+    };
+    let calls = &metrics::SYSCALLS;
+    field(b"syscalls", calls.dispatched.value());
+    field(b"negative_returns", calls.negative_returns.value());
+    field(b"enosys", calls.unsupported.value());
+    field(b"blocked", calls.blocked.value());
+    field(b"yields", calls.yields.value());
+    field(b"fork_requests", calls.forks.value());
+    field(b"exec_requests", calls.execs.value());
+    field(b"cache_hits", metrics::CACHE_HITS.value());
+    field(b"cache_fills", metrics::CACHE_FILLS.value());
+    field(b"cache_evictions", metrics::CACHE_EVICTIONS.value());
+    field(b"block_errors", metrics::BLOCK_ERRORS.value());
+    field(b"log_unread", LOG.unread());
+    field(b"log_dropped_messages", LOG.dropped.load(Relaxed));
+    field(b"log_overwritten_bytes", LOG.overwritten.load(Relaxed));
+    field(b"timer_interrupts", time::timer_runtime_snapshot().interrupts());
+    cursor
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+
+    #[test]
+    fn stats_are_listed_read_only_and_support_offset_reads() {
+        let mounts = VfsMountTable::new();
+        let path = VfsPath::new(b"/proc/dualarch").unwrap();
+        let entry = proc_root_dir_entry(11).unwrap().unwrap();
+        assert_eq!(entry.name(), b"dualarch");
+        assert_eq!(entry.next_offset(), 12);
+        assert!(builtin_open(path, OpenOptions::from_linux_flags(1).unwrap(), &mounts).is_err());
+        let file = builtin_open(path, OpenOptions::from_linux_flags(0).unwrap(), &mounts)
+            .unwrap().unwrap();
+        assert_eq!(builtin_path_for_open_file(file), Some(path.bytes()));
+        let len = file.identity().byte_len();
+        let mut out = [0; 8];
+        assert_eq!(builtin_read_at(file, &mounts, 0, &mut out), Some(Ok(8)));
+        assert_eq!(&out, b"syscalls");
+        assert_eq!(builtin_read_at(file, &mounts, len - 1, &mut out), Some(Ok(1)));
+        assert_eq!(out[0], b'\n');
+        assert_eq!(builtin_read_at(file, &mounts, len, &mut out), Some(Ok(0)));
     }
 }

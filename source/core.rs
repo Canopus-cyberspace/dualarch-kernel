@@ -2,6 +2,9 @@
 
 // 引入 block 子模块，将块设备抽象从当前入口拆开。
 pub mod block;
+pub mod ramdisk;
+pub(crate) mod klog;
+pub(crate) mod metrics;
 // 引入 fs 子模块，将文件系统与 fd 层从当前入口拆开。
 pub mod fs;
 // 引入 loader 子模块，将用户程序加载器从当前入口拆开。
