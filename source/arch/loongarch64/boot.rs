@@ -3,12 +3,10 @@ use crate::arch::contract::{
     ContextSwitchServices, EarlyBootInfo, FatalConsole, HardwareReadiness, MmuServices,
     TimerServices, TrapServices, UserEntryServices,
 };
-use crate::core::mm::{BootMemory, BootMemoryBlocker, KernelLayout, PhysRange, PAGE_SIZE};
+use crate::core::mm::{BootMemory, KernelLayout};
 
-// QEMU_VIRT_HIGH_RAM_START 是内核核心代码依赖的固定常量，集中定义可以避免同一数值在多处漂移。
-const QEMU_VIRT_HIGH_RAM_START: usize = 0x9000_0000;
-// QEMU_VIRT_MIN_HIGH_RAM_END 固定长度或数量边界，相关检查统一引用这个约束。
-const QEMU_VIRT_MIN_HIGH_RAM_END: usize = 0xc000_0000;
+#[cfg(any(test, target_arch = "loongarch64"))]
+mod fw_cfg;
 
 // early_boot_info 是 内核核心代码 的辅助函数，负责 early boot info 相关的状态更新或结果计算。
 pub fn early_boot_info(arg0: usize, arg1: usize) -> EarlyBootInfo {
@@ -56,7 +54,13 @@ pub fn bsp_services(boot: EarlyBootInfo) -> BspServices {
 pub fn discover_boot_memory(boot: EarlyBootInfo, layout: KernelLayout) -> BootMemory {
     let fdt_address = boot.firmware_arg1();
     if fdt_address == 0 {
-        return qemu_virt_boot_memory(layout);
+        #[cfg(target_arch = "loongarch64")]
+        return match fw_cfg::memory_after_kernel(layout.image()) {
+            Ok(range) => BootMemory::UsableRange(range),
+            Err(blocker) => BootMemory::NotReady(blocker),
+        };
+        #[cfg(not(target_arch = "loongarch64"))]
+        return BootMemory::NotReady(crate::core::mm::BootMemoryBlocker::DiscoveryRequired);
     }
 
     match unsafe { fdt::discover_memory(fdt_address, layout) } {
@@ -73,26 +77,4 @@ pub fn discover_boot_init_path(boot: EarlyBootInfo) -> Result<BootInitPath, Boot
     }
 
     unsafe { fdt::discover_boot_init_path(fdt_address) }
-}
-
-// qemu_virt_boot_memory 是 内核核心代码 的辅助函数，负责 qemu virt boot memory 相关的状态更新或结果计算。
-fn qemu_virt_boot_memory(layout: KernelLayout) -> BootMemory {
-    let image = layout.image();
-    if image.start() < QEMU_VIRT_HIGH_RAM_START || image.end() > QEMU_VIRT_MIN_HIGH_RAM_END {
-        return BootMemory::NotReady(BootMemoryBlocker::KernelImageOutsideUsableMemory);
-    }
-
-    let first_free = match image
-        .end()
-        .checked_add(PAGE_SIZE - 1)
-        .map(|end| end & !(PAGE_SIZE - 1))
-    {
-        Some(first_free) if first_free < QEMU_VIRT_MIN_HIGH_RAM_END => first_free,
-        _ => return BootMemory::NotReady(BootMemoryBlocker::NoUsableFramesAfterKernel),
-    };
-
-    match PhysRange::new(first_free, QEMU_VIRT_MIN_HIGH_RAM_END) {
-        Ok(range) => BootMemory::UsableRange(range),
-        Err(_) => BootMemory::NotReady(BootMemoryBlocker::NoUsableFramesAfterKernel),
-    }
 }

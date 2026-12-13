@@ -28,14 +28,16 @@
 
 只有操作 3 和 10 对普通调用者开放，其余操作要求 `CAP_SYSLOG`。这是 Linux 接口的子集。空流读取和锁竞争返回 `EAGAIN`，中断重入时放弃本次日志写入并计数。缓冲区按字节覆盖，截断时可能只保留一条消息的后半部分。
 
-[只读文件 `/proc/dualarch`](source/core/fs/vfs/proc.rs)提供 24 项计数，包括系统调用分派、负返回值、阻塞、fork 和 exec 请求、缓存命中与淘汰、设备错误、日志丢失及定时器中断。[计数器](source/core/metrics.rs)独立采样，分段读取时字段位置固定。数值可在两次读取之间变化，fork 和 exec 请求数也不代表最终成功次数。
+[只读文件 `/proc/dualarch`](source/core/fs/vfs/proc.rs)提供 27 项计数，包括系统调用分派、负返回值、阻塞、fork 和 exec 请求、缓存命中与淘汰、设备错误、日志丢失及定时器中断。[计数器](source/core/metrics.rs)独立采样，分段读取时字段位置固定。数值可在两次读取之间变化，fork 和 exec 请求数也不代表最终成功次数。
 
 ## 物理内存分配
+
+RISC-V 通过设备树获得可用区间，并限制在内核映射窗口内。LoongArch 在没有设备树的 QEMU 直接启动环境下，通过 [fw_cfg](source/arch/loongarch64/boot/fw_cfg.rs) 读取 `etc/memmap`，选择包含内核的 RAM 区间，在保留区之前停止。固件数据缺失或异常时报告内存未就绪。目前每次只管理一个连续区间。
 
 [伙伴分配器](source/core/mm/buddy.rs)由两个架构共用，接管内核镜像之后的可用物理帧。它将描述符放在可用区前部，从剩余区域划分对齐的二次幂块。每页使用 12 字节描述符，按实际物理页号计算伙伴。非对齐区间的首尾可用页也参与分配。
 
 - **分配与归还**。19 个阶对应 4 KiB 至 1 GiB 的块。位图查找非空链表，双向链表支持直接摘除伙伴。按需拆分、归还时逐阶合并，拒绝未对齐、越界和重复释放。分配单页无需扫描原来的 8192 个回收槽。
-- **批量映射**。ELF 段、初始栈和预填充匿名映射每批最多取 32 页。内存碎片化时可以缩短批次。每个页表项安装成功后独立接管一个帧，提前退出会归还尚未提交的帧。写时复制仍由专门的引用表决定最后一次归还。
+- **批量映射**。ELF 段、初始栈和预填充匿名映射每批最多取 32 页。内存碎片化时可以缩短批次。每个页表项安装成功后独立接管一个帧，提前退出会归还尚未提交的帧。共享帧只在最后一个引用释放时归还。
 - **稀疏页表回收**。[共享遍历器](source/core/mm/user_tables.rs)在撤销映射前检查整个范围，跳过没有下级页表的空洞，再自底向上摘除空表。两种架构分别解码页表项并刷新本地 TLB。当前依赖单核独占修改页表，尚未实现跨核 TLB 同步。
 - **内存核算**。`/proc/meminfo` 与 `sysinfo` 分别按 KiB 和字节报告分配器管理的总量和空闲量，均排除内核镜像及分配器元数据。`/proc/buddyinfo` 的第 k 列数据为空闲的 2^k 页块数，各列按块大小加权后等于空闲页数。当前只有一个物理内存区域。
 
@@ -43,13 +45,14 @@
 
 ## Fork 写时复制
 
-- **共用的帧规则。**[COW 引用表](source/core/mm/cow_refs.rs)以物理页帧地址登记共享关系。首次共享同时计入父页和子页，继续 fork 增加同一条记录。按页帧号散列到 8192 个固定槽，冲突时线性探测。最后一个引用移除时，仅将探测路径经过空洞的记录前移，保持后续查找可达。整个过程不申请堆内存。
+- **页帧所有权。**[页描述符](source/core/mm/buddy.rs)在原有的对齐空隙内存放 16 位引用计数，结构大小仍为 12 字节。分配时引用数为 1，fork 为每个子映射增加一次引用，子映射安装失败时撤回。物理页号直接索引描述符，所有受管页都能登记共享关系。单帧最多支持 65535 个引用，溢出时拒绝新增引用。
 - **写入缺页。**只有一个引用时，就地恢复该页的写权限。仍有共享者时，申请并复制新帧，更新页表并刷新 TLB，然后释放旧引用。最后一个映射退出时，旧帧才可以被回收。
-- **架构边界。**[RISC-V](source/arch/riscv64/mmu/user_memory.rs) 和 [LoongArch64](source/arch/loongarch64/mmu/user_memory.rs) 各自维护 PTE 编码和 TLB 刷新。引用表只同步共享帧元数据，进程地址空间的修改仍遵循当前内核的单核执行模型。
+- **架构边界。**[RISC-V](source/arch/riscv64/mmu/user_memory.rs) 和 [LoongArch64](source/arch/loongarch64/mmu/user_memory.rs) 各自维护 PTE 编码和 TLB 刷新。分配器锁保护引用计数和空闲链表，页表修改仍遵循当前内核的单核执行模型。
+- **可观察性。**`/proc/dualarch` 中的 `frames_shared` 是当前至少有两个引用的页帧数量。`cow_retains` 累计成功登记的子映射引用，包含后续回滚的登记。`cow_copies` 只计写入时实际复制的页数。
 
 ## 构建
 
-在 Linux 或 WSL 安装 Bash、Make 和 Rust。以下命令生成 `kernel-rv` 与 `kernel-la`，并运行 69 项宿主测试。VFS 测试使用较大栈数组，内存紧张时可用 `CARGO_BUILD_JOBS=1 make all` 串行构建。
+在 Linux 或 WSL 安装 Bash、Make 和 Rust。以下命令生成 `kernel-rv` 与 `kernel-la`，并运行 72 项宿主测试。VFS 测试使用较大栈数组，内存紧张时可用 `CARGO_BUILD_JOBS=1 make all` 串行构建。
 
 ```bash
 rustup target add riscv64gc-unknown-none-elf loongarch64-unknown-none
@@ -64,20 +67,24 @@ make smoke
 # 也可仅测试一种后端
 bash tools/smoke/run.sh embedded
 bash tools/smoke/run.sh virtio
+# 同一内核分别用 640 和 704 MiB 启动，检查托管页数随内存增长
+DUALARCH_SMOKE_SCALE=1 bash tools/smoke/run.sh virtio
 ```
+
+用户态程序通过 `clone(SIGCHLD)` 创建子进程。子进程写入私有页、撤销另一个共享页并退出。父进程使用 `wait4` 核对退出码和原始数据，再写入独占页，最后检查可用页数恢复到创建映射之前的值。
 
 测试使用单核 QEMU 和静态用户程序，覆盖从引导到用户态文件读取的路径。完整应用兼容性、并发压力与真机运行仍需单独验证。工程从比赛代码的 `official-clean` 分支整理而来。
 
-## 引用表验证与微基准
+## 写时复制验证与微基准
 
-测试覆盖满表回绕、引用计数溢出、零容量和 5 万次混合操作。混合测试使用独立的定长数组作为参考模型，对照每次共享、释放和独占升级的结果。散列分布良好时查找通常只需少量探测。严重冲突或接近满载时，探测和删除仍可能遍历全表。
+[宿主测试](source/core/mm/buddy/cow_tests.rs)覆盖 16384 页同时共享、计数溢出、错误地址、复用和最后一个引用的回收。随机测试用独立数组对照 5 万次操作后的独占状态、共享帧数和空闲量。
 
-[宿主微基准](tools/cow_bench.rs)对连续 4 KiB 页逐一执行共享登记、子进程释放、父进程独占升级，输出每批 11 次测量的中位数。只计引用表操作，不含页表复制、缺页处理和 TLB 刷新。以下命令可在同一工具链下比较前后实现。
+[宿主微基准](tools/cow_bench.rs)直接编译内核分配器，在宿主进程中提供页对齐内存。计时范围包括登记共享、子进程释放和父进程独占检查，报告 11 批耗时的中位数。以下命令可复现旧版散列表和新版页描述符的测量。两者都不计入页表遍历、调度、缺页和 TLB 刷新开销，结果不能直接推算为完整 fork 提速比。
 
 ```bash
 mkdir -p target
-git show 2b8c9d6:source/core/mm/cow_refs.rs > target/cow_before.rs
-sed 's|../source/core/mm/cow_refs.rs|cow_before.rs|' tools/cow_bench.rs > target/bench_before.rs
+git show 23b22f4:source/core/mm/cow_refs.rs > target/cow_before.rs
+git show 23b22f4:tools/cow_bench.rs | sed 's|../source/core/mm/cow_refs.rs|cow_before.rs|' > target/bench_before.rs
 rustc -O --edition=2021 target/bench_before.rs -o target/before
 rustc -O --edition=2021 tools/cow_bench.rs -o target/after
 target/before && target/after

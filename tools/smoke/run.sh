@@ -34,7 +34,6 @@ for arch in riscv64 loongarch64; do
         -d "$work/root" "$disk"
 
     for mode in "${modes[@]}"; do
-        echo "=== $arch / $mode ==="
         if [[ $mode == embedded ]]; then
             export DUALARCH_ROOTFS="$disk"
             args=()
@@ -46,12 +45,33 @@ for arch in riscv64 loongarch64; do
         fi
         cargo build --locked --target "$target" --bin "source-$arch-kernel"
         elf="$CARGO_TARGET_DIR/$target/debug/source-$arch-kernel"
-        status=0
-        timeout 15s "qemu-system-$arch" -machine virt -smp 1 -m 1G -nographic \
-            -no-reboot -kernel "$elf" "${args[@]}" > "$work/serial" 2>&1 || status=$?
-        tail -n 33 "$work/serial"
-        [[ $status == 0 || $status == 124 ]]
-        grep -Fq "$expected" "$work/serial"
-        grep -Fq 'dualarch: smoke PASS' "$work/serial"
+        sizes=(1024)
+        if [[ ${DUALARCH_SMOKE_SCALE:-0} == 1 ]]; then
+            sizes=(640 704)
+        fi
+        previous=0
+        for mib in "${sizes[@]}"; do
+            echo "=== $arch / $mode / ${mib} MiB ==="
+            status=0
+            timeout 15s "qemu-system-$arch" -machine virt -smp 1 -m "${mib}M" -nographic \
+                -no-reboot -kernel "$elf" "${args[@]}" > "$work/serial" 2>&1 || status=$?
+            tail -n 37 "$work/serial"
+            [[ $status == 0 || $status == 124 ]]
+            grep -Fq "$expected" "$work/serial"
+            grep -Fq 'dualarch: fork COW PASS' "$work/serial"
+            grep -Fq 'dualarch: smoke PASS' "$work/serial"
+            total=$(awk '$1 == "frames_total" { print $2 }' "$work/serial" | tr -d '\r')
+            [[ $total =~ ^[1-9][0-9]*$ ]]
+            if (( previous )); then
+                # A 64 MiB increment buys floor or ceil(64 MiB / 4108)
+                # user frames, depending on the previous metadata remainder.
+                delta=$((total - previous))
+                if (( delta != 16336 && delta != 16337 )); then
+                    echo "unexpected frame count change: $previous -> $total" >&2
+                    exit 1
+                fi
+            fi
+            previous=$total
+        done
     done
 done
