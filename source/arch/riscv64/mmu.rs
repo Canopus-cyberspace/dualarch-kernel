@@ -10,7 +10,7 @@ use crate::arch::contract::{
     ReadinessReason, UserMmuBlocker, UserMmuState,
 };
 use crate::core::mm::buddy::{recycle_user_frame, recycle_user_frame_start, Reservation};
-use crate::core::mm::cow_refs::CowFrameRefs;
+use crate::core::mm::buddy;
 use crate::core::mm::{
     BootFrameAllocator, FrameAllocError, MappingFlags, PageTableRoot, PhysFrame,
     ProcessMemoryAccess, UserAddressSpace, UserAddressSpaceLoadPlan, UserCopyError,
@@ -67,8 +67,6 @@ const PTE_A: usize = 1 << 6;
 const PTE_D: usize = 1 << 7;
 // PTE_COW 是RISC-V 页表管理依赖的固定常量，集中定义可以避免同一数值在多处漂移。
 const PTE_COW: usize = 1 << 8;
-// COW_FRAME_REFCOUNT_SLOTS 固定长度或数量边界，相关检查统一引用这个约束。
-const COW_FRAME_REFCOUNT_SLOTS: usize = 8192;
 
 // RootPageTable 是 RISC-V 页表管理 的状态载体，字段组合表达需要一起维护的不变量。
 #[repr(align(4096))]
@@ -80,8 +78,6 @@ struct RootPageTable {
 static mut KERNEL_ROOT_TABLE: RootPageTable = RootPageTable {
     entries: [0; SV39_ROOT_ENTRIES],
 };
-
-static COW_FRAME_REFS: CowFrameRefs<COW_FRAME_REFCOUNT_SLOTS> = CowFrameRefs::new();
 
 // 引入 hardware 子模块，将hardware 相关逻辑从当前入口拆开。
 mod hardware;
@@ -657,7 +653,9 @@ unsafe fn clone_user_leaf(
     let source_pte = source_entry.read_volatile();
     let frame_start = pte_phys(source_pte);
     let frame = PhysFrame::new(frame_start).map_err(|_| UserMapError::NotReady)?;
-    cow_retain_for_fork(frame_start)?;
+    if !buddy::retain_for_fork(frame) {
+        return Err(UserMapError::FrameExhausted);
+    }
     let cow_flags = cow_shared_flags(source_pte);
     if source_pte & PTE_COW == 0 {
         source_entry.write_volatile(leaf_pte(frame_start, cow_flags));
@@ -670,7 +668,7 @@ unsafe fn clone_user_leaf(
         cow_flags,
     );
     if result.is_err() {
-        cow_release_frame(frame_start);
+        recycle_user_frame(frame);
     }
     result
 }
@@ -708,26 +706,8 @@ unsafe fn copy_frame_bytes(destination: PhysFrame, source: usize) {
     }
 }
 
-fn cow_retain_for_fork(frame_start: usize) -> Result<(), UserMapError> {
-    COW_FRAME_REFS
-        .retain_for_fork(frame_start)
-        .then_some(())
-        .ok_or(UserMapError::FrameExhausted)
-}
-
-// 释放 user leaf mapping 持有的资源，避免页帧、fd 槽位或等待节点泄漏。
 fn release_user_leaf_mapping(pte: usize) {
-    if pte_is_cow(pte) {
-        cow_release_frame(pte_phys(pte));
-    } else {
-        recycle_user_frame_start(pte_phys(pte));
-    }
-}
-
-fn cow_release_frame(frame_start: usize) {
-    if COW_FRAME_REFS.release(frame_start) {
-        recycle_user_frame_start(frame_start);
-    }
+    recycle_user_frame_start(pte_phys(pte));
 }
 
 // 把 frame alloc error to map 压缩成稳定错误编码，供日志、状态寄存器或 errno 路径使用。

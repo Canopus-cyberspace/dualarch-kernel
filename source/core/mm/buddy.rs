@@ -16,8 +16,13 @@ const BATCH_PAGES: usize = 32;
 struct Page {
     prev: u32,
     next: u32,
+    // The two bytes fit the padding beside the tag. Each allocation starts
+    // with one owner, including page tables and pending loader reservations.
+    refs: u16,
     tag: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<Page>() == 12);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Stats {
@@ -29,6 +34,9 @@ pub(crate) struct Stats {
     pub rejected: usize,
     pub failures: usize,
     pub released: usize,
+    pub shared: usize,
+    pub retains: usize,
+    pub copies: usize,
     pub largest: usize,
     pub blocks: [usize; ORDERS],
 }
@@ -77,6 +85,7 @@ impl<'a> Buddy<'a> {
         self.pages[index] = Page {
             prev: NONE,
             next,
+            refs: 0,
             tag: order as u8 + 1,
         };
         self.heads[order] = index as u32;
@@ -85,7 +94,7 @@ impl<'a> Buddy<'a> {
     }
 
     fn unlink(&mut self, index: usize, order: usize) {
-        let Page { prev, next, tag } = self.pages[index];
+        let Page { prev, next, tag, .. } = self.pages[index];
         debug_assert_eq!(tag, order as u8 + 1);
         if prev == NONE {
             self.heads[order] = next;
@@ -125,6 +134,7 @@ impl<'a> Buddy<'a> {
         let count = 1 << order;
         for page in &mut self.pages[index..index + count] {
             page.tag = IN_USE;
+            page.refs = 1;
         }
         self.stats.free -= count;
         if count > 1 {
@@ -133,16 +143,45 @@ impl<'a> Buddy<'a> {
         Ok(((self.base + index) * PAGE_SIZE, count))
     }
 
+    fn live_index(&self, address: usize) -> Option<usize> {
+        if address % PAGE_SIZE != 0 {
+            return None;
+        }
+        let index = (address / PAGE_SIZE).checked_sub(self.base)?;
+        (self.pages.get(index)?.tag == IN_USE).then_some(index)
+    }
+
+    fn retain(&mut self, address: usize) -> bool {
+        let Some(index) = self.live_index(address) else {
+            return false;
+        };
+        let page = &mut self.pages[index];
+        let Some(refs) = page.refs.checked_add(1) else {
+            return false;
+        };
+        page.refs = refs;
+        self.stats.shared += usize::from(refs == 2);
+        self.stats.retains += 1;
+        true
+    }
+
+    fn unique(&self, address: usize) -> Option<bool> {
+        self.live_index(address)
+            .map(|index| self.pages[index].refs == 1)
+    }
+
+    // Returns true for every valid release. Only the last one recycles RAM.
     fn release(&mut self, address: usize) -> bool {
-        let pfn = address / PAGE_SIZE;
-        if address % PAGE_SIZE != 0
-            || pfn < self.base
-            || !matches!(self.pages.get(pfn - self.base), Some(page) if page.tag == IN_USE)
-        {
+        let Some(mut index) = self.live_index(address) else {
             self.stats.rejected += 1;
             return false;
+        };
+        let page = &mut self.pages[index];
+        page.refs -= 1;
+        if page.refs != 0 {
+            self.stats.shared -= usize::from(page.refs == 1);
+            return true;
         }
-        let mut index = pfn - self.base;
         self.pages[index].tag = TAIL;
         let mut order = 0;
         while order + 1 < ORDERS {
@@ -255,6 +294,26 @@ pub(crate) fn allocate() -> Result<PhysFrame, FrameAllocError> {
     PhysFrame::new(take(1)?.0)
 }
 
+pub(crate) fn retain_for_fork(frame: PhysFrame) -> bool {
+    GLOBAL.with(|pool| pool.as_mut().is_some_and(|p| p.retain(frame.start())))
+}
+
+/// The single CPU owns the current address space through the PTE update.
+/// An unknown frame is an error, never permission to make a page writable.
+pub(crate) fn is_unique(frame: PhysFrame) -> Option<bool> {
+    GLOBAL.with(|pool| pool.as_ref()?.unique(frame.start()))
+}
+
+pub(crate) fn release_after_copy(frame: PhysFrame) {
+    GLOBAL.with(|pool| {
+        if let Some(pool) = pool {
+            if pool.release(frame.start()) {
+                pool.stats.copies += 1;
+            }
+        }
+    });
+}
+
 pub(crate) fn recycle_user_frame_start(address: usize) {
     GLOBAL.with(|pool| {
         if let Some(pool) = pool {
@@ -306,6 +365,9 @@ impl Drop for Reservation {
 }
 
 #[cfg(test)]
+mod cow_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -349,6 +411,7 @@ mod tests {
         assert_eq!(pool.snapshot().largest, largest);
         for (index, &leased) in live.iter().enumerate() {
             assert_eq!(pool.pages[index].tag == IN_USE, leased);
+            assert_eq!(pool.pages[index].refs != 0, leased);
         }
     }
 

@@ -1671,6 +1671,9 @@ fn write_dualarch_stats(out: &mut [u8]) -> usize {
     field(b"buddy_batches", frames.batches);
     field(b"buddy_invalid_frees", frames.rejected);
     field(b"buddy_failures", frames.failures);
+    field(b"frames_shared", frames.shared);
+    field(b"cow_retains", frames.retains);
+    field(b"cow_copies", frames.copies);
     cursor
 }
 

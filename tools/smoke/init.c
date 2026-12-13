@@ -121,6 +121,39 @@ static void check_sparse_unmap(void) {
     check(free_frames() == before, "no leaked page tables");
 }
 
+static void check_fork_cow(void) {
+    const unsigned long before = free_frames();
+    const long len = 3 * 4096;
+    long addr = call6(222, 0, len, 3, 0x8022, -1, 0);
+    check(addr > 0, "fork mapping");
+    volatile unsigned char *data = (volatile unsigned char *)addr;
+    data[0] = 13;
+    data[4096] = 19;
+    data[8192] = 23;
+    long pid = call6(220, 17, 0, 0, 0, 0, 0); // clone(SIGCHLD)
+    check(pid >= 0, "fork");
+    if (pid == 0) {
+        check(data[0] == 13 && data[4096] == 19, "child inherited pages");
+        data[0] = 43;
+        check(data[0] == 43, "child private page");
+        check(call(215, addr + 4096, 4096, 0) == 0, "child unmap shared page");
+        call(93, 37, 0, 0);
+        __builtin_unreachable();
+    }
+    int status = 0;
+    check(call(260, pid, (long)&status, 0) == pid, "wait4 child");
+    check(status == (37 << 8), "child exit status");
+    check(data[0] == 13 && data[4096] == 19 && data[8192] == 23, "parent isolation");
+    unsigned long unique = free_frames();
+    data[0] = 47;
+    data[4096] = 53;
+    data[8192] = 59;
+    check(free_frames() == unique, "sole owner upgrades in place");
+    check(call(215, addr, len, 0) == 0, "unmap after wait4");
+    check(free_frames() == before, "fork frame balance");
+    print("dualarch: fork COW PASS\n");
+}
+
 static void check_memory(void) {
     for (long i = 0; i < 17; i++) {
         check(bss[i * 4096] == 0, "zero-filled ELF pages");
@@ -160,6 +193,7 @@ void _start(void) {
 
     check_memory();
     check_sparse_unmap();
+    check_fork_cow();
     long fd = call(56, -100, (long)"/proc/dualarch", 0); // openat
     check(fd >= 0, "open stats");
     long total = 0;
@@ -178,6 +212,9 @@ void _start(void) {
     check(metric(total, "buddy_merges") > 0, "physical frame coalescing");
     check(metric(total, "buddy_invalid_frees") == 0, "invalid frame release");
     check(metric(total, "buddy_failures") == 0, "frame exhaustion");
+    check(metric(total, "frames_shared") == 0, "no references retained after wait");
+    check(metric(total, "cow_retains") >= 3, "fork registered shared frames");
+    check(metric(total, "cow_copies") > 0, "child write triggered COW");
     check_memory_stats(metric(total, "frames_total"), metric(total, "frames_free"));
     fd = call(56, -100, (long)"/probe", 0);
     check(fd >= 0, "open ext4 file");
